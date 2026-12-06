@@ -3,9 +3,9 @@ requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "clockdrift"
-version = "0.2.0"
-description = "Check reporting-day agreement and replay transaction dates before and after an upgrade"
+name = "tzskew"
+version = "0.3.0"
+description = "Catch timezone-rule skew between Python and PostgreSQL before it moves reporting dates"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
@@ -16,7 +16,7 @@ dependencies = ["psycopg[binary]>=3.2,<4", "tzdata>=2025.2"]
 Repository = "https://github.com/Kishanr7/clockdrift"
 
 [project.scripts]
-clockdrift = "clockdrift:main"
+tzskew = "tzskew:main"
 
 [tool.setuptools]
-py-modules = ["clockdrift"]
+py-modules = ["tzskew"]

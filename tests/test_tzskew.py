@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from zoneinfo import ZoneInfo
 
-from clockdrift import compare, read_transactions
+from tzskew import compare, read_transactions
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -45,7 +45,7 @@ class CliTests(TestCase):
     def test_missing_connection_exits_two(self):
         result = run_cli("UTC", "")
         self.assertEqual(result.returncode, 2)
-        self.assertIn("CLOCKDRIFT_DSN", result.stderr)
+        self.assertIn("TZSKEW_DSN", result.stderr)
         self.assertEqual(result.stdout, "")
 
     def test_inaccessible_database_hides_connection_details(self):
@@ -60,22 +60,27 @@ class CliTests(TestCase):
 
 def run_cli(zone, dsn):
     return subprocess.run(
-        [sys.executable, "-m", "clockdrift", "--zone", zone, str(EXAMPLE)],
-        env={**os.environ, "CLOCKDRIFT_DSN": dsn},
+        [sys.executable, "-m", "tzskew", "--zone", zone, str(EXAMPLE)],
+        env={**os.environ, "TZSKEW_DSN": dsn},
         cwd=ROOT, capture_output=True, text=True, check=False, timeout=30,
     )
 
 
 class PostgresTests(TestCase):
     def setUp(self):
-        self.dsn = os.environ.get("CLOCKDRIFT_DSN")
+        self.dsn = os.environ.get("TZSKEW_DSN")
         if not self.dsn:
-            self.skipTest("Set CLOCKDRIFT_DSN to run PostgreSQL integration tests")
+            self.skipTest("Set TZSKEW_DSN to run PostgreSQL integration tests")
 
     def test_vancouver_reports_exact_movement_and_counts(self):
         result = run_cli("America/Vancouver", self.dsn)
         self.assertEqual(result.returncode, 1, result.stderr or result.stdout)
-        self.assertEqual(json.loads(result.stdout), {
+        report = json.loads(result.stdout)
+        environment = report.pop("environment")
+        self.assertEqual(environment["python"]["engine"], "python")
+        self.assertEqual(environment["postgres"]["engine"], "postgres")
+        self.assertTrue(environment["postgres"]["server_version"])
+        self.assertEqual(report, {
             "zone": "America/Vancouver",
             "checked": 3,
             "moved_transactions": [{
