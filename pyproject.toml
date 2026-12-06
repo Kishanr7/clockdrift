@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "clockdrift"
+version = "0.1.0"
+description = "Compare Python and PostgreSQL reporting dates for the same transactions"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+dependencies = ["psycopg[binary]>=3.2,<4", "tzdata>=2025.2"]
+
+[project.urls]
+Repository = "https://github.com/Kishanr7/clockdrift"
+
+[project.scripts]
+clockdrift = "clockdrift:main"
+
+[tool.setuptools]
+py-modules = ["clockdrift"]
