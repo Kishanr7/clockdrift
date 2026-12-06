@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "clockdrift"
-version = "0.1.0"
-description = "Compare Python and PostgreSQL reporting dates for the same transactions"
+version = "0.2.0"
+description = "Check reporting-day agreement and replay transaction dates before and after an upgrade"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"

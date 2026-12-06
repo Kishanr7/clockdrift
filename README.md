@@ -38,6 +38,28 @@ Standard output is JSON. Exit code **0** means every date agrees, **1** means at
 
 ClockDrift compares Python's `ZoneInfo` conversion and PostgreSQL's `AT TIME ZONE` date bucketing. It reports disagreement and leaves the choice of reporting date to your application.
 
+## Compare reporting dates before and after an upgrade
+
+Capture the dates in the current environment, then replay the same fixture in the candidate environment. Keep the baseline JSON and the fixture together as CI artifacts. A comparison exits **1** if any transaction changes reporting date, even if daily totals still balance. Exit **2** means the comparison could not run.
+
+```sh
+clockdrift baseline capture --zone America/Vancouver events.csv > baseline.json
+clockdrift baseline compare baseline.json events.csv
+```
+
+The default source is the current Python environment. Use `--engine postgres` with `CLOCKDRIFT_DSN` to capture or replay a PostgreSQL environment. To test your own reporting logic, export one row per fixture ID with columns `id,reporting_date` and dates in `YYYY-MM-DD` format, then pass `--dates path/to/report.csv` to either command.
+
+The fixture accepts `id,timestamp` or `id,timestamp,amount_minor`. The optional amount is a signed integer in a single currency's minor units, such as cents. The report includes moved transactions, daily count deltas and, if provided, daily amount deltas. ClockDrift rejects changes to fixture IDs, normalized UTC instants or amounts. Reordering rows and expressing the same instant with a different offset are allowed.
+
+To reproduce the Vancouver upgrade using the two sources, reuse the older Python and updated PostgreSQL setup above.
+
+```sh
+PYTHONTZPATH="" clockdrift baseline capture --zone America/Vancouver examples/vancouver-amounts.csv > baseline.json
+clockdrift baseline compare baseline.json examples/vancouver-amounts.csv --engine postgres
+```
+
+The sample moves one transaction and 25,000 cents from November 1 to November 2. Its overall transaction count and amount stay the same.
+
 ## Test
 
 ```sh
