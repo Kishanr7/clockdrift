@@ -15,7 +15,7 @@ jobs:
       postgres:
         image: postgres:18.7
         env:
-          POSTGRES_PASSWORD: clockdrift-ci
+          POSTGRES_PASSWORD: tzskew-ci
         ports:
           - "5432:5432"
         options: >-
@@ -24,7 +24,7 @@ jobs:
           --health-timeout 3s
           --health-retries 10
     env:
-      CLOCKDRIFT_DSN: postgresql://postgres:clockdrift-ci@localhost:5432/postgres
+      TZSKEW_DSN: postgresql://postgres:tzskew-ci@localhost:5432/postgres
       PYTHONTZPATH: ""
     steps:
       - uses: actions/checkout@v7.0.1

@@ -7,17 +7,30 @@ import json
 import os
 import re
 import sys
+import zoneinfo
 from collections import Counter
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import psycopg
 
 
+BATCH_SIZE = 1000
+MAX_PROBE_INSTANTS = 500_000
+
 # Keep the order of the CSV intact and bind all user inputs as values.
 REPORTING_DATES = """
     SELECT ((instant AT TIME ZONE %s)::date)::text
+    FROM unnest(%s::timestamptz[]) WITH ORDINALITY AS events(instant, position)
+    ORDER BY position
+"""
+
+# UTC offsets in seconds, so a rule change shows up even when no date moves.
+UTC_OFFSETS = """
+    SELECT extract(
+        epoch FROM (instant AT TIME ZONE %s) - (instant AT TIME ZONE 'UTC')
+    )::integer
     FROM unnest(%s::timestamptz[]) WITH ORDINALITY AS events(instant, position)
     ORDER BY position
 """
@@ -68,23 +81,57 @@ def read_transactions(path):
     return [(key, instant) for key, (instant, _) in read_events(path).items()]
 
 
-def postgres_reporting_dates(transactions, zone, dsn):
-    postgres_dates = []
+def system_tz_version(directory):
+    """Return the IANA release of a system timezone directory, if it records one."""
+    for name, pattern in (("tzdata.zi", r"# version (\S+)"), ("+VERSION", r"(\S+)")):
+        try:
+            with open(os.path.join(directory, name), encoding="utf-8") as stream:
+                match = re.match(pattern, stream.readline())
+        except (OSError, UnicodeDecodeError):
+            continue
+        if match:
+            return match.group(1)
+    return None
+
+
+def python_environment(key):
+    """Describe where ZoneInfo finds ``key``, following its own lookup order."""
+    info = {"engine": "python", "python_version": sys.version.split()[0]}
+    for directory in zoneinfo.TZPATH:
+        if os.path.isfile(os.path.join(directory, key)):
+            return {**info, "tz_source": directory, "iana_version": system_tz_version(directory)}
+    try:
+        import tzdata
+        version = tzdata.IANA_VERSION
+    except (ImportError, AttributeError):
+        version = None
+    return {**info, "tz_source": "tzdata package", "iana_version": version}
+
+
+def postgres_values(query, instants, zone, dsn):
+    """Run ``query`` over the instants in batches and describe the server."""
+    values = []
     with psycopg.connect(
         dsn, connect_timeout=5, options="-c default_transaction_read_only=on "
         "-c statement_timeout=15000 -c DateStyle=ISO,YMD"
     ) as connection:
-        for start in range(0, len(transactions), 1000):
-            batch = transactions[start : start + 1000]
-            rows = connection.execute(
-                REPORTING_DATES, (zone, [instant for _, instant in batch])
-            )
-            postgres_dates.extend(day for (day,) in rows)
-    return postgres_dates
+        for start in range(0, len(instants), BATCH_SIZE):
+            rows = connection.execute(query, (zone, instants[start : start + BATCH_SIZE]))
+            values.extend(value for (value,) in rows)
+        (version,) = connection.execute("SHOW server_version").fetchone()
+    # PostgreSQL has no SQL function for its IANA release. The server version
+    # shows the build, and distro builds often use the system tzdata package.
+    return values, {"engine": "postgres", "server_version": version}
+
+
+def postgres_reporting_dates(transactions, zone, dsn):
+    return postgres_values(
+        REPORTING_DATES, [instant for _, instant in transactions], zone, dsn
+    )
 
 
 def compare(transactions, zone, dsn):
-    postgres_dates = postgres_reporting_dates(transactions, zone.key, dsn)
+    postgres_dates, postgres_info = postgres_reporting_dates(transactions, zone.key, dsn)
 
     python_counts = Counter()
     postgres_counts = Counter()
@@ -115,10 +162,112 @@ def compare(transactions, zone, dsn):
             })
     return {
         "zone": zone.key,
+        "environment": {"python": python_environment(zone.key), "postgres": postgres_info},
         "checked": len(transactions),
         "moved_transactions": moved,
         "changed_daily_counts": changed_days,
     }
+
+
+def format_offset(seconds):
+    sign = "-" if seconds < 0 else "+"
+    hours, rest = divmod(abs(seconds), 3600)
+    minutes, seconds = divmod(rest, 60)
+    return f"{sign}{hours:02}:{minutes:02}" + (f":{seconds:02}" if seconds else "")
+
+
+def probe_instants(start, end, step):
+    first = datetime.combine(start, time(), UTC)
+    stop = datetime.combine(end, time(), UTC)
+    if stop <= first:
+        raise ValueError("--end must be after --start")
+    count = -(-(stop - first) // step)
+    if count > MAX_PROBE_INSTANTS:
+        raise ValueError(
+            f"Probe would check {count} instants (limit {MAX_PROBE_INSTANTS}). "
+            "Shorten the range or raise --step-minutes."
+        )
+    return [first + index * step for index in range(count)]
+
+
+def disagreement_spans(instants, python_offsets, postgres_offsets, step):
+    """Merge consecutive samples that disagree in the same way into spans."""
+    spans = []
+    previous = None
+    for instant, python, postgres in zip(
+        instants, python_offsets, postgres_offsets, strict=True
+    ):
+        if python == postgres:
+            previous = None
+            continue
+        other_date = (
+            (instant + timedelta(seconds=python)).date()
+            != (instant + timedelta(seconds=postgres)).date()
+        )
+        key = (python, postgres)
+        if previous is not None and previous[0] == key and previous[1] + step == instant:
+            span = spans[-1]
+            span["last_utc"] = instant.isoformat()
+            span["samples"] += 1
+            span["samples_on_other_date"] += other_date
+        else:
+            spans.append({
+                "first_utc": instant.isoformat(),
+                "last_utc": instant.isoformat(),
+                "python_offset": format_offset(python),
+                "postgres_offset": format_offset(postgres),
+                "samples": 1,
+                "samples_on_other_date": int(other_date),
+            })
+        previous = (key, instant)
+    return spans
+
+
+def probe_command(args):
+    parser = argparse.ArgumentParser(
+        prog="tzskew probe",
+        description=(
+            "Compare Python and PostgreSQL UTC offsets on a time grid, "
+            "with no fixture or production data."
+        ),
+    )
+    parser.add_argument("--zone", required=True, help="IANA reporting timezone")
+    parser.add_argument(
+        "--start", type=date.fromisoformat, help="First UTC day (default: today)"
+    )
+    parser.add_argument(
+        "--end", type=date.fromisoformat,
+        help="UTC day after the last sample (default: start + 731 days)",
+    )
+    parser.add_argument(
+        "--step-minutes", type=int, default=15, choices=range(1, 1441),
+        metavar="1-1440", help="Grid spacing (default: 15)",
+    )
+    options = parser.parse_args(args)
+
+    zone = ZoneInfo(options.zone)
+    start = options.start or datetime.now(UTC).date()
+    end = options.end or start + timedelta(days=731)
+    step = timedelta(minutes=options.step_minutes)
+    instants = probe_instants(start, end, step)
+
+    python_offsets = [
+        int(instant.astimezone(zone).utcoffset().total_seconds()) for instant in instants
+    ]
+    postgres_offsets, postgres_info = postgres_values(
+        UTC_OFFSETS, instants, zone.key, database_dsn()
+    )
+    spans = disagreement_spans(instants, python_offsets, postgres_offsets, step)
+    report = {
+        "zone": zone.key,
+        "environment": {"python": python_environment(zone.key), "postgres": postgres_info},
+        "start": start.isoformat(),
+        "end": end.isoformat(),
+        "step_minutes": options.step_minutes,
+        "checked": len(instants),
+        "disagreements": spans,
+    }
+    return report, int(bool(spans))
 
 
 def fixture_digest(events):
@@ -144,21 +293,22 @@ def check_date_ids(dates, events):
 
 
 def reporting_dates(args, events, zone):
+    """Return (source, environment, dates) for the selected source."""
     if args.dates:
         dates = {
             key: iso_date(value)
             for _, (key, value) in csv_records(args.dates, [["id", "reporting_date"]])
         }
         check_date_ids(dates, events)
-        return "csv", dates
+        return "csv", None, dates
 
     if args.engine == "postgres":
         transactions = [(key, instant) for key, (instant, _) in events.items()]
-        values = postgres_reporting_dates(transactions, zone, database_dsn())
-        return "postgres", dict(zip(events, values, strict=True))
+        values, info = postgres_reporting_dates(transactions, zone, database_dsn())
+        return "postgres", info, dict(zip(events, values, strict=True))
 
     timezone = ZoneInfo(zone)
-    return "python", {
+    return "python", python_environment(zone), {
         key: instant.astimezone(timezone).date().isoformat()
         for key, (instant, _) in events.items()
     }
@@ -175,14 +325,16 @@ def load_baseline(path):
         and isinstance(snapshot.get("fixture_sha256"), str)
         and re.fullmatch(r"[0-9a-f]{64}", snapshot["fixture_sha256"])
         and isinstance(snapshot.get("dates"), dict)
+        # Optional, so baselines from clockdrift 0.2.0 still load.
+        and isinstance(snapshot.get("environment"), (dict, type(None)))
     ):
-        raise ValueError("Invalid or unsupported ClockDrift baseline")
+        raise ValueError("Invalid or unsupported tzskew baseline")
     for value in snapshot["dates"].values():
         iso_date(value)
     return snapshot
 
 
-def compare_baseline(events, before, after, source):
+def compare_baseline(events, before, after, source, environment=None):
     old_counts = Counter(before["dates"].values())
     new_counts = Counter(after.values())
     old_amounts, new_amounts = Counter(), Counter()
@@ -223,6 +375,8 @@ def compare_baseline(events, before, after, source):
         "zone": before["zone"],
         "before_source": before["source"],
         "after_source": source,
+        "before_environment": before.get("environment"),
+        "after_environment": environment,
         "fixture_sha256": before["fixture_sha256"],
         "checked": len(events),
         "moved_transactions": moved,
@@ -232,7 +386,7 @@ def compare_baseline(events, before, after, source):
 
 def baseline_command(args):
     parser = argparse.ArgumentParser(
-        prog="clockdrift baseline", description="Capture or replay reporting dates."
+        prog="tzskew baseline", description="Capture or replay reporting dates."
     )
     commands = parser.add_subparsers(dest="command", required=True)
     capture = commands.add_parser("capture", help="Write baseline JSON to stdout")
@@ -251,36 +405,43 @@ def baseline_command(args):
     if options.command == "capture":
         # Confirm the label is an IANA timezone even when dates come from a CSV.
         ZoneInfo(options.zone)
-        source, dates = reporting_dates(options, events, options.zone)
+        source, environment, dates = reporting_dates(options, events, options.zone)
         return {
             "schema_version": 1, "zone": options.zone, "source": source,
-            "fixture_sha256": digest, "dates": dict(sorted(dates.items())),
+            "environment": environment, "fixture_sha256": digest,
+            "dates": dict(sorted(dates.items())),
         }, 0
 
     before = load_baseline(options.baseline)
     if before["fixture_sha256"] != digest:
         raise ValueError("Fixture differs from baseline. Reuse the same IDs, instants and amounts.")
     check_date_ids(before["dates"], events)
-    source, dates = reporting_dates(options, events, before["zone"])
-    report = compare_baseline(events, before, dates, source)
+    source, environment, dates = reporting_dates(options, events, before["zone"])
+    report = compare_baseline(events, before, dates, source, environment)
     return report, int(bool(report["moved_transactions"]))
 
 
 def database_dsn():
-    dsn = os.environ.get("CLOCKDRIFT_DSN")
+    dsn = os.environ.get("TZSKEW_DSN")
     if not dsn:
-        raise ValueError("Set CLOCKDRIFT_DSN to the PostgreSQL connection string")
+        raise ValueError("Set TZSKEW_DSN to the PostgreSQL connection string")
     return dsn
 
 
 def main():
     parser = argparse.ArgumentParser(
+        prog="tzskew",
         description=__doc__,
-        epilog="For before/after comparisons, run clockdrift baseline --help.",
+        epilog=(
+            "Subcommands: 'tzskew probe --help' checks a zone with no fixture; "
+            "'tzskew baseline --help' compares dates before and after an upgrade."
+        ),
     )
     try:
         args = sys.argv[1:]
-        if args[:1] == ["baseline"] and (len(args) == 1 or args[1] in {
+        if args[:1] == ["probe"]:
+            report, status = probe_command(args[1:])
+        elif args[:1] == ["baseline"] and (len(args) == 1 or args[1] in {
             "capture", "compare", "-h", "--help"
         }):
             report, status = baseline_command(args[1:])
@@ -292,12 +453,12 @@ def main():
             report = compare(read_transactions(options.csv), zone, database_dsn())
             status = int(bool(report["moved_transactions"]))
     except ZoneInfoNotFoundError:
-        parser.exit(2, "clockdrift: Unknown Python timezone. Use an IANA key such as America/Vancouver.\n")
+        parser.exit(2, "tzskew: Unknown Python timezone. Use an IANA key such as America/Vancouver.\n")
     except psycopg.Error as exc:
         code = f" (SQLSTATE {exc.sqlstate})" if exc.sqlstate else ""
-        parser.exit(2, f"clockdrift: PostgreSQL connection or query failed{code}.\n")
+        parser.exit(2, f"tzskew: PostgreSQL connection or query failed{code}.\n")
     except (OSError, ValueError, OverflowError, csv.Error) as exc:
-        parser.exit(2, f"clockdrift: {exc}\n")
+        parser.exit(2, f"tzskew: {exc}\n")
 
     json.dump(report, sys.stdout, indent=2)
     print()

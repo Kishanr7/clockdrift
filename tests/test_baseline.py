@@ -6,7 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase, skipUnless
 
-from clockdrift import compare_baseline, fixture_digest, load_baseline, read_events
+from tzskew import compare_baseline, fixture_digest, load_baseline, read_events
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -22,7 +22,7 @@ class BaselineTests(TestCase):
 
     def run_cli(self, *args, status=0):
         result = subprocess.run(
-            [sys.executable, "-m", "clockdrift", "baseline", *map(str, args)],
+            [sys.executable, "-m", "tzskew", "baseline", *map(str, args)],
             cwd=ROOT, capture_output=True, text=True, timeout=30,
         )
         self.assertEqual(result.returncode, status, result.stderr or result.stdout)
@@ -102,15 +102,42 @@ class BaselineTests(TestCase):
         with self.assertRaisesRegex(ValueError, "integer amount_minor"):
             read_events(invalid, include_amounts=True)
         self.baseline.write_text('{"schema_version": 2}', encoding="utf-8")
-        with self.assertRaisesRegex(ValueError, "unsupported ClockDrift baseline"):
+        with self.assertRaisesRegex(ValueError, "unsupported tzskew baseline"):
             load_baseline(self.baseline)
 
-    @skipUnless(os.environ.get("CLOCKDRIFT_DSN"), "Set CLOCKDRIFT_DSN for PostgreSQL")
+    def test_baseline_records_both_environments(self):
+        baseline = self.capture(VANCOUVER)
+        self.assertEqual(baseline["environment"]["engine"], "python")
+        self.assertIn("tz_source", baseline["environment"])
+        report = self.run_cli("compare", self.baseline, VANCOUVER)
+        self.assertEqual(report["before_environment"], baseline["environment"])
+        self.assertEqual(report["after_environment"], baseline["environment"])
+
+    def test_csv_source_has_no_environment(self):
+        dates = self.write(
+            "dates.csv",
+            "id,reporting_date\ntxn-1,2026-11-01\ntxn-2,2026-11-01\ntxn-3,2026-11-02\n",
+        )
+        baseline = self.capture(VANCOUVER, "--dates", dates)
+        self.assertIsNone(baseline["environment"])
+
+    def test_loads_baselines_without_environment(self):
+        # Baselines written by clockdrift 0.2.0 have no environment field.
+        baseline = self.capture(VANCOUVER)
+        del baseline["environment"]
+        self.baseline.write_text(json.dumps(baseline), encoding="utf-8")
+        report = self.run_cli("compare", self.baseline, VANCOUVER)
+        self.assertIsNone(report["before_environment"])
+        self.assertEqual(report["moved_transactions"], [])
+
+    @skipUnless(os.environ.get("TZSKEW_DSN"), "Set TZSKEW_DSN for PostgreSQL")
     def test_upgrade_moves_one_transaction_and_25000_minor_units(self):
         baseline = self.capture(VANCOUVER)
         self.assertEqual(baseline["dates"]["txn-2"], "2026-11-01")
         report = self.run_cli("compare", self.baseline, VANCOUVER, "--engine", "postgres", status=1)
         self.assertEqual(report["after_source"], "postgres")
+        self.assertEqual(report["before_environment"]["engine"], "python")
+        self.assertEqual(report["after_environment"]["engine"], "postgres")
         self.assertEqual(report["moved_transactions"], [{
             "id": "txn-2", "timestamp_utc": "2026-11-02T07:30:00+00:00",
             "before_date": "2026-11-01", "after_date": "2026-11-02", "amount_minor": 25000,
