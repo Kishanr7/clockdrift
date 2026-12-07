@@ -60,21 +60,34 @@ def csv_records(path, headers):
         raise ValueError("CSV must contain at least one row")
 
 
+def parse_timestamp(text, line):
+    """Parse an ISO 8601 timestamp with a UTC offset and return it in UTC."""
+    try:
+        instant = datetime.fromisoformat(text)
+    except ValueError:
+        if re.search(r"[T ]\d{2}:\d{2}:60(?![0-9])", text):
+            raise ValueError(
+                f"CSV line {line} has a leap second (:60), which Python datetimes "
+                "cannot represent. Use :59 or the following second."
+            ) from None
+        raise ValueError(f"CSV line {line} requires an ISO 8601 timestamp") from None
+    if instant.utcoffset() is None:
+        raise ValueError(
+            f"CSV line {line} requires a timestamp with a UTC offset, such as Z or -07:00"
+        )
+    try:
+        return instant.astimezone(UTC)
+    except OverflowError:
+        raise ValueError(f"CSV line {line} has a timestamp outside the supported range") from None
+
+
 def read_events(path, *, include_amounts=False):
     headers = [["id", "timestamp"]]
     if include_amounts:
         headers.append(["id", "timestamp", "amount_minor"])
     events = {}
     for line, (transaction_id, timestamp, *amount) in csv_records(path, headers):
-        try:
-            instant = datetime.fromisoformat(timestamp)
-            if instant.utcoffset() is None:
-                raise ValueError
-            instant = instant.astimezone(UTC)
-        except (ValueError, OverflowError):
-            raise ValueError(
-                f"CSV line {line} requires an ISO 8601 timestamp with an offset"
-            ) from None
+        instant = parse_timestamp(timestamp, line)
         if amount and not re.fullmatch(r"[+-]?[0-9]+", amount[0]):
             raise ValueError(f"CSV line {line} requires an integer amount_minor")
         events[transaction_id] = (instant, int(amount[0]) if amount else None)
@@ -118,7 +131,12 @@ PYTHON_LIBRARIES = ("zoneinfo", "pytz")
 def python_zone(key, library="zoneinfo"):
     """Return the tzinfo for ``key`` from ``library`` and describe its data."""
     if library != "pytz":
-        return ZoneInfo(key), python_environment(key)
+        try:
+            zone = ZoneInfo(key)
+        except ZoneInfoNotFoundError:
+            # Carry the bare key so the error message can name it.
+            raise ZoneInfoNotFoundError(key) from None
+        return zone, python_environment(key)
     try:
         import pytz
     except ImportError:
@@ -257,39 +275,69 @@ def disagreement_spans(instants, python_offsets, postgres_offsets, step):
     return spans
 
 
-def check_command(options):
-    # Report an unknown zone before a missing connection string.
-    python_zone(options.zone, options.python_engine)
-    report = compare(
-        read_transactions(options.csv), options.zone, database_dsn(), options.python_engine
+def requested_zones(options):
+    """Return the --zone values in order without repeats, after checking each."""
+    zones = list(dict.fromkeys(options.zone))
+    # Report an unknown zone before a missing connection string or a query.
+    for key in zones:
+        python_zone(key, options.python_engine)
+    return zones
+
+
+def combine_reports(results):
+    """Keep the single-zone report shape; wrap several zones in a list."""
+    if len(results) == 1:
+        return results[0]
+    reports = [report for report, _ in results]
+    return (
+        {"zones": [report["zone"] for report in reports], "reports": reports},
+        max(status for _, status in results),
     )
-    return report, int(bool(report["moved_transactions"]))
+
+
+def check_command(options):
+    # Check every input before asking for a connection.
+    zones = requested_zones(options)
+    transactions = read_transactions(options.csv)
+    dsn = database_dsn()
+    results = []
+    for key in zones:
+        report = compare(transactions, key, dsn, options.python_engine)
+        results.append((report, int(bool(report["moved_transactions"]))))
+    return combine_reports(results)
 
 
 def probe_command(options):
-    zone, python_info = python_zone(options.zone, options.python_engine)
+    # Check every input before asking for a connection.
+    zones = requested_zones(options)
     start = options.start or datetime.now(UTC).date()
     end = options.end or start + timedelta(days=731)
     step = timedelta(minutes=options.step_minutes)
     instants = probe_instants(start, end, step)
+    dsn = database_dsn()
+    results = []
+    for key in zones:
+        report = probe_zone(key, options.python_engine, instants, step, dsn)
+        report.update(
+            start=start.isoformat(), end=end.isoformat(),
+            step_minutes=options.step_minutes, checked=len(instants),
+            disagreements=report.pop("disagreements"),
+        )
+        results.append((report, int(bool(report["disagreements"]))))
+    return combine_reports(results)
 
+
+def probe_zone(key, library, instants, step, dsn):
+    zone, python_info = python_zone(key, library)
     python_offsets = [
         int(instant.astimezone(zone).utcoffset().total_seconds()) for instant in instants
     ]
-    postgres_offsets, postgres_info = postgres_values(
-        UTC_OFFSETS, instants, options.zone, database_dsn()
-    )
-    spans = disagreement_spans(instants, python_offsets, postgres_offsets, step)
-    report = {
-        "zone": options.zone,
+    postgres_offsets, postgres_info = postgres_values(UTC_OFFSETS, instants, key, dsn)
+    return {
+        "zone": key,
         "environment": {"python": python_info, "postgres": postgres_info},
-        "start": start.isoformat(),
-        "end": end.isoformat(),
-        "step_minutes": options.step_minutes,
-        "checked": len(instants),
-        "disagreements": spans,
+        "disagreements": disagreement_spans(instants, python_offsets, postgres_offsets, step),
     }
-    return report, int(bool(spans))
 
 
 def fixture_digest(events):
@@ -412,7 +460,7 @@ def baseline_command(options):
     digest = fixture_digest(events)
     if options.step == "capture":
         # Confirm the label is an IANA timezone even when dates come from a CSV.
-        ZoneInfo(options.zone)
+        python_zone(options.zone)
         source, environment, dates = reporting_dates(options, events, options.zone)
         return {
             "schema_version": 1, "zone": options.zone, "source": source,
@@ -481,7 +529,9 @@ def build_parser():
         description=__doc__,
         epilog=(
             "Without a command, arguments go to 'check', so "
-            "'tzskew --zone ZONE events.csv' still works."
+            "'tzskew --zone ZONE events.csv' still works. A CSV file named "
+            "check, probe or baseline needs the explicit form, "
+            "'tzskew check --zone ZONE probe'."
         ),
     )
     parser.add_argument("--version", action="version", version=f"tzskew {tzskew_version()}")
@@ -494,7 +544,10 @@ def build_parser():
         description="Compare the reporting dates Python and PostgreSQL give a CSV of transactions.",
     )
     check.add_argument("csv", type=Path, help="CSV with id,timestamp columns")
-    check.add_argument("--zone", required=True, help="IANA reporting timezone")
+    check.add_argument(
+        "--zone", required=True, action="append",
+        help="IANA reporting timezone; repeat to check several zones",
+    )
     check.set_defaults(handler=check_command)
     python_engine_help = "Python timezone library to compare (default: zoneinfo)"
     check.add_argument(
@@ -508,7 +561,10 @@ def build_parser():
             "with no fixture or production data."
         ),
     )
-    probe.add_argument("--zone", required=True, help="IANA reporting timezone")
+    probe.add_argument(
+        "--zone", required=True, action="append",
+        help="IANA reporting timezone; repeat to probe several zones",
+    )
     probe.add_argument(
         "--start", type=date.fromisoformat, help="First UTC day (default: today)"
     )
@@ -561,8 +617,11 @@ def main(argv=None):
     options = parser.parse_args(args)
     try:
         report, status = options.handler(options)
-    except ZoneInfoNotFoundError:
-        parser.exit(2, "tzskew: Unknown Python timezone. Use an IANA key such as America/Vancouver.\n")
+    except ZoneInfoNotFoundError as exc:
+        parser.exit(
+            2, f"tzskew: Unknown Python timezone {exc.args[0]!r}. "
+            "Use an IANA key such as America/Vancouver.\n",
+        )
     except psycopg.Error as exc:
         parser.exit(2, f"tzskew: {postgres_error_message(exc, os.environ.get('TZSKEW_DSN', ''))}\n")
     except (OSError, ValueError, OverflowError, csv.Error) as exc:

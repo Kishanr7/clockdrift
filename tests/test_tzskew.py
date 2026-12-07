@@ -37,6 +37,18 @@ class CsvTests(TestCase):
             with self.subTest(text=text), self.assertRaises(ValueError):
                 self.read_csv(text)
 
+    def test_timestamp_errors_say_what_is_wrong(self):
+        for timestamp, message in [
+            ("2016-12-31T23:59:60Z", "leap second"),
+            ("2016-12-31 23:59:60+00:00", "leap second"),
+            ("2026-11-02T07:30:00", "UTC offset"),
+            ("yesterday", "requires an ISO 8601 timestamp"),
+            ("0001-01-01T00:00:00+01:00", "outside the supported range"),
+        ]:
+            with self.subTest(timestamp=timestamp):
+                with self.assertRaisesRegex(ValueError, f"CSV line 2 .*{message}"):
+                    self.read_csv(f"id,timestamp\na,{timestamp}\n")
+
     def read_csv(self, text):
         with TemporaryDirectory() as directory:
             path = Path(directory) / "input.csv"

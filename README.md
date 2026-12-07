@@ -31,13 +31,25 @@ Install tzskew into the application's own Python environment, so it checks the t
 
 `samples_on_other_date` counts the samples that land on a different local date. A span can have offsets that disagree while every sample keeps its date. That is still a rule difference, and the exit code is still **1**.
 
+## Several reporting zones
+
+Repeat `--zone` on `check` or `probe` to cover every zone you report in, in one run:
+
+```sh
+tzskew probe --zone America/Vancouver --zone Europe/London --zone Asia/Kolkata
+```
+
+With one zone the report is unchanged. With several, the output is `{"zones": [...], "reports": [...]}`, holding one report per zone in the order given. The exit code is **1** if any zone disagrees. Every zone is checked before PostgreSQL is queried, so a typo fails at once with exit **2**. `baseline` takes one zone, because a baseline file records one zone.
+
 ## Check your own transactions
 
 ```sh
 tzskew check --zone America/Vancouver examples/vancouver.csv
 ```
 
-Use a CSV with unique transaction IDs and ISO 8601 timestamps that include a UTC offset. The report includes those IDs and timestamps. Use representative synthetic data when publishing CI logs.
+Use a CSV with unique transaction IDs and ISO 8601 timestamps that include a UTC offset. The report includes those IDs and timestamps. Use representative synthetic data when publishing CI logs. Leap seconds (`23:59:60`) are rejected, because Python datetimes cannot represent them.
+
+The shorter `tzskew --zone ZONE events.csv` also runs `check`. A CSV file named `check`, `probe` or `baseline` needs the explicit form, such as `tzskew check --zone ZONE probe`.
 
 A fixture only finds disagreements at the instants it contains. Transactions from last month will not show a rule change that starts next month, so run `probe` across the dates you will report on.
 
