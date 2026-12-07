@@ -14,6 +14,8 @@ export TZSKEW_DSN='postgresql://user:password@localhost/database'
 tzskew probe --zone America/Vancouver
 ```
 
+Install tzskew into the application's own Python environment, so it checks the timezone data the application uses. Installing it never upgrades that data. On Windows, where Python has no system timezone files, it requires the `tzdata` package at any version and leaves an installed one alone.
+
 `probe` needs no data. It samples every 15 minutes from today for two years and compares the UTC offset Python and PostgreSQL apply to each instant. Use `--start`, `--end` (UTC dates, end exclusive) and `--step-minutes` to change the grid. Disagreements come back as spans:
 
 ```json

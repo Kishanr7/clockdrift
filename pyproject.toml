@@ -10,7 +10,12 @@ readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
 license-files = ["LICENSE"]
-dependencies = ["psycopg[binary]>=3.2,<4", "tzdata>=2025.2"]
+# tzskew measures the app environment's tzdata, so never upgrade it. Windows
+# has no system timezone files, so zoneinfo needs some tzdata version there.
+dependencies = ["psycopg[binary]>=3.2,<4", "tzdata; sys_platform == 'win32'"]
+
+[project.optional-dependencies]
+pytz = ["pytz"]
 
 [project.urls]
 Repository = "https://github.com/Kishanr7/tzskew"
