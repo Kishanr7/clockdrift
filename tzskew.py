@@ -10,6 +10,7 @@ import sys
 import zoneinfo
 from collections import Counter
 from datetime import UTC, date, datetime, time, timedelta
+from importlib import metadata
 from pathlib import Path
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -463,6 +464,15 @@ def database_dsn():
 
 
 COMMANDS = ("check", "probe", "baseline")
+TOP_LEVEL_OPTIONS = ("-h", "--help", "--version")
+
+
+def tzskew_version():
+    try:
+        return metadata.version("tzskew")
+    except metadata.PackageNotFoundError:
+        # Running from a source checkout that was never installed.
+        return "unknown (not installed)"
 
 
 def build_parser():
@@ -474,6 +484,7 @@ def build_parser():
             "'tzskew --zone ZONE events.csv' still works."
         ),
     )
+    parser.add_argument("--version", action="version", version=f"tzskew {tzskew_version()}")
     commands = parser.add_subparsers(
         dest="command", required=True, metavar="{check,probe,baseline}"
     )
@@ -544,7 +555,7 @@ def build_parser():
 def main(argv=None):
     args = list(sys.argv[1:] if argv is None else argv)
     # Keep the 0.x form 'tzskew --zone ZONE events.csv' working.
-    if args and args[0] not in (*COMMANDS, "-h", "--help"):
+    if args and args[0] not in (*COMMANDS, *TOP_LEVEL_OPTIONS):
         args.insert(0, "check")
     parser = build_parser()
     options = parser.parse_args(args)
