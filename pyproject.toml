@@ -13,7 +13,7 @@ license-files = ["LICENSE"]
 dependencies = ["psycopg[binary]>=3.2,<4", "tzdata>=2025.2"]
 
 [project.urls]
-Repository = "https://github.com/Kishanr7/clockdrift"
+Repository = "https://github.com/Kishanr7/tzskew"
 
 [project.scripts]
 tzskew = "tzskew:main"
