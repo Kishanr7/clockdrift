@@ -57,13 +57,41 @@ class CliTests(TestCase):
         self.assertNotIn("test-secret", result.stderr)
         self.assertEqual(result.stdout, "")
 
+    def test_help_lists_every_command(self):
+        result = run_args("--help")
+        self.assertEqual(result.returncode, 0)
+        for command in ("check", "probe", "baseline"):
+            self.assertIn(command, result.stdout)
+
+    def test_check_command_and_legacy_form_behave_the_same(self):
+        for args in (["check", "--zone", "UTC", str(EXAMPLE)], ["--zone", "UTC", str(EXAMPLE)]):
+            with self.subTest(args=args):
+                result = run_args(*args, dsn="")
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("TZSKEW_DSN", result.stderr)
+
+    def test_usage_errors_exit_two(self):
+        for args in ([], ["baseline", "--zone", "UTC", str(EXAMPLE)], ["check"]):
+            with self.subTest(args=args):
+                result = run_args(*args)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("usage: tzskew", result.stderr)
+                self.assertEqual(result.stdout, "")
+
+
+def run_args(*args, dsn=None):
+    env = {**os.environ}
+    env.pop("TZSKEW_DSN", None)
+    if dsn is not None:
+        env["TZSKEW_DSN"] = dsn
+    return subprocess.run(
+        [sys.executable, "-m", "tzskew", *args],
+        env=env, cwd=ROOT, capture_output=True, text=True, check=False, timeout=30,
+    )
+
 
 def run_cli(zone, dsn):
-    return subprocess.run(
-        [sys.executable, "-m", "tzskew", "--zone", zone, str(EXAMPLE)],
-        env={**os.environ, "TZSKEW_DSN": dsn},
-        cwd=ROOT, capture_output=True, text=True, check=False, timeout=30,
-    )
+    return run_args("--zone", zone, str(EXAMPLE), dsn=dsn)
 
 
 class PostgresTests(TestCase):

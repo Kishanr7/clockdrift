@@ -223,28 +223,12 @@ def disagreement_spans(instants, python_offsets, postgres_offsets, step):
     return spans
 
 
-def probe_command(args):
-    parser = argparse.ArgumentParser(
-        prog="tzskew probe",
-        description=(
-            "Compare Python and PostgreSQL UTC offsets on a time grid, "
-            "with no fixture or production data."
-        ),
-    )
-    parser.add_argument("--zone", required=True, help="IANA reporting timezone")
-    parser.add_argument(
-        "--start", type=date.fromisoformat, help="First UTC day (default: today)"
-    )
-    parser.add_argument(
-        "--end", type=date.fromisoformat,
-        help="UTC day after the last sample (default: start + 731 days)",
-    )
-    parser.add_argument(
-        "--step-minutes", type=int, default=15, choices=range(1, 1441),
-        metavar="1-1440", help="Grid spacing (default: 15)",
-    )
-    options = parser.parse_args(args)
+def check_command(options):
+    report = compare(read_transactions(options.csv), ZoneInfo(options.zone), database_dsn())
+    return report, int(bool(report["moved_transactions"]))
 
+
+def probe_command(options):
     zone = ZoneInfo(options.zone)
     start = options.start or datetime.now(UTC).date()
     end = options.end or start + timedelta(days=731)
@@ -384,25 +368,10 @@ def compare_baseline(events, before, after, source, environment=None):
     }
 
 
-def baseline_command(args):
-    parser = argparse.ArgumentParser(
-        prog="tzskew baseline", description="Capture or replay reporting dates."
-    )
-    commands = parser.add_subparsers(dest="command", required=True)
-    capture = commands.add_parser("capture", help="Write baseline JSON to stdout")
-    capture.add_argument("--zone", required=True, help="IANA reporting timezone")
-    replay = commands.add_parser("compare", help="Compare a candidate with baseline JSON")
-    replay.add_argument("baseline", type=Path, help="JSON from baseline capture")
-    for command in (capture, replay):
-        command.add_argument("csv", type=Path, help="The same fixture for both runs")
-        source = command.add_mutually_exclusive_group()
-        source.add_argument("--engine", choices=("python", "postgres"), default="python")
-        source.add_argument("--dates", type=Path, help="Pipeline CSV with id,reporting_date")
-    options = parser.parse_args(args)
-
+def baseline_command(options):
     events = read_events(options.csv, include_amounts=True)
     digest = fixture_digest(events)
-    if options.command == "capture":
+    if options.step == "capture":
         # Confirm the label is an IANA timezone even when dates come from a CSV.
         ZoneInfo(options.zone)
         source, environment, dates = reporting_dates(options, events, options.zone)
@@ -428,30 +397,84 @@ def database_dsn():
     return dsn
 
 
-def main():
+COMMANDS = ("check", "probe", "baseline")
+
+
+def build_parser():
     parser = argparse.ArgumentParser(
         prog="tzskew",
         description=__doc__,
         epilog=(
-            "Subcommands: 'tzskew probe --help' checks a zone with no fixture; "
-            "'tzskew baseline --help' compares dates before and after an upgrade."
+            "Without a command, arguments go to 'check', so "
+            "'tzskew --zone ZONE events.csv' still works."
         ),
     )
+    commands = parser.add_subparsers(
+        dest="command", required=True, metavar="{check,probe,baseline}"
+    )
+
+    check = commands.add_parser(
+        "check", help="Compare Python and PostgreSQL dates for a CSV of transactions",
+        description="Compare the reporting dates Python and PostgreSQL give a CSV of transactions.",
+    )
+    check.add_argument("csv", type=Path, help="CSV with id,timestamp columns")
+    check.add_argument("--zone", required=True, help="IANA reporting timezone")
+    check.set_defaults(handler=check_command)
+
+    probe = commands.add_parser(
+        "probe", help="Compare Python and PostgreSQL offsets with no fixture",
+        description=(
+            "Compare Python and PostgreSQL UTC offsets on a time grid, "
+            "with no fixture or production data."
+        ),
+    )
+    probe.add_argument("--zone", required=True, help="IANA reporting timezone")
+    probe.add_argument(
+        "--start", type=date.fromisoformat, help="First UTC day (default: today)"
+    )
+    probe.add_argument(
+        "--end", type=date.fromisoformat,
+        help="UTC day after the last sample (default: start + 731 days)",
+    )
+    probe.add_argument(
+        "--step-minutes", type=int, default=15, choices=range(1, 1441),
+        metavar="1-1440", help="Grid spacing (default: 15)",
+    )
+    probe.set_defaults(handler=probe_command)
+
+    baseline = commands.add_parser(
+        "baseline", help="Capture or replay reporting dates across an upgrade",
+        description="Capture or replay reporting dates across an upgrade.",
+    )
+    baseline.set_defaults(handler=baseline_command)
+    steps = baseline.add_subparsers(dest="step", required=True, metavar="{capture,compare}")
+    capture = steps.add_parser(
+        "capture", help="Write baseline JSON to stdout",
+        description="Write the fixture's reporting dates as baseline JSON to stdout.",
+    )
+    capture.add_argument("--zone", required=True, help="IANA reporting timezone")
+    replay = steps.add_parser(
+        "compare", help="Compare a candidate with baseline JSON",
+        description="Compare the fixture's reporting dates now with a baseline.",
+    )
+    replay.add_argument("baseline", type=Path, help="JSON from baseline capture")
+    for step in (capture, replay):
+        step.add_argument("csv", type=Path, help="The same fixture for both runs")
+        source = step.add_mutually_exclusive_group()
+        source.add_argument("--engine", choices=("python", "postgres"), default="python")
+        source.add_argument("--dates", type=Path, help="Pipeline CSV with id,reporting_date")
+    return parser
+
+
+def main(argv=None):
+    args = list(sys.argv[1:] if argv is None else argv)
+    # Keep the 0.x form 'tzskew --zone ZONE events.csv' working.
+    if args and args[0] not in (*COMMANDS, "-h", "--help"):
+        args.insert(0, "check")
+    parser = build_parser()
+    options = parser.parse_args(args)
     try:
-        args = sys.argv[1:]
-        if args[:1] == ["probe"]:
-            report, status = probe_command(args[1:])
-        elif args[:1] == ["baseline"] and (len(args) == 1 or args[1] in {
-            "capture", "compare", "-h", "--help"
-        }):
-            report, status = baseline_command(args[1:])
-        else:
-            parser.add_argument("csv", type=Path, help="CSV with id,timestamp columns")
-            parser.add_argument("--zone", required=True, help="IANA reporting timezone")
-            options = parser.parse_args(args)
-            zone = ZoneInfo(options.zone)
-            report = compare(read_transactions(options.csv), zone, database_dsn())
-            status = int(bool(report["moved_transactions"]))
+        report, status = options.handler(options)
     except ZoneInfoNotFoundError:
         parser.exit(2, "tzskew: Unknown Python timezone. Use an IANA key such as America/Vancouver.\n")
     except psycopg.Error as exc:
