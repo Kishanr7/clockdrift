@@ -9,7 +9,7 @@ tzskew was called ClockDrift up to version 0.2.0. The name changed because `cloc
 Requires Python 3.11+ and a reachable PostgreSQL instance. tzskew runs one read-only transaction and needs no tables or schema setup. It sets no startup options and prepares no statements, so it also works through PgBouncer in transaction mode. Pass the connection string through `TZSKEW_DSN`, ideally using your CI secret store. Connection and query errors show the database's message with the password removed. If the string cannot be parsed, only the error type is shown, because libpq may quote it. The blocks below use Bash.
 
 ```sh
-python -m pip install .
+python -m pip install tzskew
 export TZSKEW_DSN='postgresql://user:password@localhost/database'
 tzskew probe --zone America/Vancouver
 ```
@@ -42,6 +42,8 @@ Use a CSV with unique transaction IDs and ISO 8601 timestamps that include a UTC
 A fixture only finds disagreements at the instants it contains. Transactions from last month will not show a rule change that starts next month, so run `probe` across the dates you will report on.
 
 ## Reproduce a reporting-day mismatch
+
+The examples below use the fixtures in [`examples/`](https://github.com/Kishanr7/tzskew/tree/main/examples). Run them from a clone of the repository, or download the CSV files.
 
 Run against PostgreSQL with IANA data **2026b or newer** for Vancouver. In the same Python environment, install the older timezone package and force Python to use it by setting an empty `PYTHONTZPATH`.
 
