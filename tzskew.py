@@ -96,7 +96,7 @@ def system_tz_version(directory):
 
 def python_environment(key):
     """Describe where ZoneInfo finds ``key``, following its own lookup order."""
-    info = {"engine": "python", "python_version": sys.version.split()[0]}
+    info = {"engine": "python", "library": "zoneinfo", "python_version": sys.version.split()[0]}
     for directory in zoneinfo.TZPATH:
         if os.path.isfile(os.path.join(directory, key)):
             return {**info, "tz_source": directory, "iana_version": system_tz_version(directory)}
@@ -106,6 +106,33 @@ def python_environment(key):
     except (ImportError, AttributeError):
         version = None
     return {**info, "tz_source": "tzdata package", "iana_version": version}
+
+
+PYTHON_LIBRARIES = ("zoneinfo", "pytz")
+
+
+def python_zone(key, library="zoneinfo"):
+    """Return the tzinfo for ``key`` from ``library`` and describe its data."""
+    if library != "pytz":
+        return ZoneInfo(key), python_environment(key)
+    try:
+        import pytz
+    except ImportError:
+        raise ValueError("The pytz engine needs pytz: pip install 'tzskew[pytz]'") from None
+    try:
+        zone = pytz.timezone(key)
+    except pytz.UnknownTimeZoneError:
+        raise ZoneInfoNotFoundError(key) from None
+    # pytz bundles its own copy of the IANA rules, independent of zoneinfo.
+    return zone, {
+        "engine": "python", "library": "pytz", "python_version": sys.version.split()[0],
+        "tz_source": "pytz package", "iana_version": pytz.OLSON_VERSION,
+    }
+
+
+def local_date(instant, zone):
+    # astimezone() calls zone.fromutc(), which pytz implements correctly.
+    return instant.astimezone(zone).date().isoformat()
 
 
 def postgres_values(query, instants, zone, dsn):
@@ -130,16 +157,17 @@ def postgres_reporting_dates(transactions, zone, dsn):
     )
 
 
-def compare(transactions, zone, dsn):
-    postgres_dates, postgres_info = postgres_reporting_dates(transactions, zone.key, dsn)
+def compare(transactions, key, dsn, library="zoneinfo"):
+    zone, python_info = python_zone(key, library)
+    python_dates = [local_date(instant, zone) for _, instant in transactions]
+    postgres_dates, postgres_info = postgres_reporting_dates(transactions, key, dsn)
 
     python_counts = Counter()
     postgres_counts = Counter()
     moved = []
-    for (transaction_id, instant), postgres_day in zip(
-        transactions, postgres_dates, strict=True
+    for (transaction_id, instant), python_day, postgres_day in zip(
+        transactions, python_dates, postgres_dates, strict=True
     ):
-        python_day = instant.astimezone(zone).date().isoformat()
         python_counts[python_day] += 1
         postgres_counts[postgres_day] += 1
         if python_day != postgres_day:
@@ -161,8 +189,8 @@ def compare(transactions, zone, dsn):
                 "delta": delta,
             })
     return {
-        "zone": zone.key,
-        "environment": {"python": python_environment(zone.key), "postgres": postgres_info},
+        "zone": key,
+        "environment": {"python": python_info, "postgres": postgres_info},
         "checked": len(transactions),
         "moved_transactions": moved,
         "changed_daily_counts": changed_days,
@@ -224,12 +252,16 @@ def disagreement_spans(instants, python_offsets, postgres_offsets, step):
 
 
 def check_command(options):
-    report = compare(read_transactions(options.csv), ZoneInfo(options.zone), database_dsn())
+    # Report an unknown zone before a missing connection string.
+    python_zone(options.zone, options.python_engine)
+    report = compare(
+        read_transactions(options.csv), options.zone, database_dsn(), options.python_engine
+    )
     return report, int(bool(report["moved_transactions"]))
 
 
 def probe_command(options):
-    zone = ZoneInfo(options.zone)
+    zone, python_info = python_zone(options.zone, options.python_engine)
     start = options.start or datetime.now(UTC).date()
     end = options.end or start + timedelta(days=731)
     step = timedelta(minutes=options.step_minutes)
@@ -239,12 +271,12 @@ def probe_command(options):
         int(instant.astimezone(zone).utcoffset().total_seconds()) for instant in instants
     ]
     postgres_offsets, postgres_info = postgres_values(
-        UTC_OFFSETS, instants, zone.key, database_dsn()
+        UTC_OFFSETS, instants, options.zone, database_dsn()
     )
     spans = disagreement_spans(instants, python_offsets, postgres_offsets, step)
     report = {
-        "zone": zone.key,
-        "environment": {"python": python_environment(zone.key), "postgres": postgres_info},
+        "zone": options.zone,
+        "environment": {"python": python_info, "postgres": postgres_info},
         "start": start.isoformat(),
         "end": end.isoformat(),
         "step_minutes": options.step_minutes,
@@ -291,10 +323,11 @@ def reporting_dates(args, events, zone):
         values, info = postgres_reporting_dates(transactions, zone, database_dsn())
         return "postgres", info, dict(zip(events, values, strict=True))
 
-    timezone = ZoneInfo(zone)
-    return "python", python_environment(zone), {
-        key: instant.astimezone(timezone).date().isoformat()
-        for key, (instant, _) in events.items()
+    # --engine python means the standard library's zoneinfo.
+    library = "pytz" if args.engine == "pytz" else "zoneinfo"
+    timezone, environment = python_zone(zone, library)
+    return args.engine, environment, {
+        key: local_date(instant, timezone) for key, (instant, _) in events.items()
     }
 
 
@@ -305,7 +338,7 @@ def load_baseline(path):
         and type(snapshot.get("schema_version")) is int
         and snapshot["schema_version"] == 1
         and isinstance(snapshot.get("zone"), str)
-        and snapshot.get("source") in ("csv", "python", "postgres")
+        and snapshot.get("source") in ("csv", "python", "pytz", "postgres")
         and isinstance(snapshot.get("fixture_sha256"), str)
         and re.fullmatch(r"[0-9a-f]{64}", snapshot["fixture_sha256"])
         and isinstance(snapshot.get("dates"), dict)
@@ -420,6 +453,10 @@ def build_parser():
     check.add_argument("csv", type=Path, help="CSV with id,timestamp columns")
     check.add_argument("--zone", required=True, help="IANA reporting timezone")
     check.set_defaults(handler=check_command)
+    python_engine_help = "Python timezone library to compare (default: zoneinfo)"
+    check.add_argument(
+        "--python-engine", choices=PYTHON_LIBRARIES, default="zoneinfo", help=python_engine_help
+    )
 
     probe = commands.add_parser(
         "probe", help="Compare Python and PostgreSQL offsets with no fixture",
@@ -439,6 +476,9 @@ def build_parser():
     probe.add_argument(
         "--step-minutes", type=int, default=15, choices=range(1, 1441),
         metavar="1-1440", help="Grid spacing (default: 15)",
+    )
+    probe.add_argument(
+        "--python-engine", choices=PYTHON_LIBRARIES, default="zoneinfo", help=python_engine_help
     )
     probe.set_defaults(handler=probe_command)
 
@@ -461,7 +501,10 @@ def build_parser():
     for step in (capture, replay):
         step.add_argument("csv", type=Path, help="The same fixture for both runs")
         source = step.add_mutually_exclusive_group()
-        source.add_argument("--engine", choices=("python", "postgres"), default="python")
+        source.add_argument(
+            "--engine", choices=("python", "pytz", "postgres"), default="python",
+            help="Where dates come from; python means zoneinfo (default: python)",
+        )
         source.add_argument("--dates", type=Path, help="Pipeline CSV with id,reporting_date")
     return parser
 

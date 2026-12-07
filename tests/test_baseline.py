@@ -8,6 +8,11 @@ from unittest import TestCase, skipUnless
 
 from tzskew import compare_baseline, fixture_digest, load_baseline, read_events
 
+try:
+    import pytz
+except ImportError:
+    pytz = None
+
 
 ROOT = Path(__file__).resolve().parents[1]
 VANCOUVER = ROOT / "examples" / "vancouver-amounts.csv"
@@ -120,6 +125,16 @@ class BaselineTests(TestCase):
         )
         baseline = self.capture(VANCOUVER, "--dates", dates)
         self.assertIsNone(baseline["environment"])
+
+    @skipUnless(pytz and pytz.OLSON_VERSION == "2025b", "Install pytz==2025.2")
+    def test_replays_a_zoneinfo_baseline_with_pytz(self):
+        # tzdata 2025.2 and pytz 2025.2 carry the same 2025b rules.
+        self.capture(VANCOUVER)
+        report = self.run_cli("compare", self.baseline, VANCOUVER, "--engine", "pytz")
+        self.assertEqual(report["after_source"], "pytz")
+        self.assertEqual(report["before_environment"]["library"], "zoneinfo")
+        self.assertEqual(report["after_environment"]["library"], "pytz")
+        self.assertEqual(report["moved_transactions"], [])
 
     def test_loads_baselines_without_environment(self):
         # Baselines written by clockdrift 0.2.0 have no environment field.

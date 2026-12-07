@@ -66,7 +66,11 @@ Every report has an `environment` section, so a failure says which side to updat
 - **Python:** `tz_source` is the system directory `zoneinfo` loaded the zone from, or `tzdata package`. `iana_version` is the IANA release, read from the package or from the directory's `tzdata.zi` or `+VERSION` file. It is `null` when the directory records no release.
 - **PostgreSQL:** `server_version` is the server build. PostgreSQL has no SQL function that returns its IANA release. Distribution builds, including the official Docker images, usually read the operating system's tzdata, so update that package rather than PostgreSQL itself.
 
-Only Python's standard `zoneinfo` is checked. Libraries such as pytz bundle their own copy of the rules. If your reporting code uses one, export its dates and compare them with `--dates` (below).
+## pytz and other timezone libraries
+
+pytz bundles its own copy of the IANA rules, separate from `zoneinfo`, and is a common source of skew in older Django and pandas code. If your reporting code uses it, install `tzskew[pytz]` and pass `--python-engine pytz` to `check` or `probe`, or `--engine pytz` to `baseline`. The environment then shows `"library": "pytz"` and pytz's own IANA release.
+
+Other libraries, such as dateutil, are not built in. Export their dates and compare them with `--dates` (below).
 
 ## Use in CI
 
@@ -83,7 +87,7 @@ tzskew baseline capture --zone America/Vancouver events.csv > baseline.json
 tzskew baseline compare baseline.json events.csv
 ```
 
-The default source is the current Python environment. Use `--engine postgres` with `TZSKEW_DSN` to capture or replay a PostgreSQL environment. To test your own reporting logic, export one row per fixture ID with columns `id,reporting_date` and dates in `YYYY-MM-DD` format, then pass `--dates path/to/report.csv` to either command.
+The default source is the current Python environment's `zoneinfo`. Use `--engine pytz` for pytz, or `--engine postgres` with `TZSKEW_DSN` to capture or replay a PostgreSQL environment. To test your own reporting logic, export one row per fixture ID with columns `id,reporting_date` and dates in `YYYY-MM-DD` format, then pass `--dates path/to/report.csv` to either command.
 
 The baseline stores the capturing environment, and the comparison reports `before_environment` and `after_environment`. Baselines from ClockDrift 0.2.0 still load; their `before_environment` is `null`.
 
@@ -101,7 +105,7 @@ The sample moves one transaction and 25,000 cents from November 1 to November 2.
 ## Test
 
 ```sh
-python -m pip install -e . tzdata==2025.2
+python -m pip install -e . tzdata==2025.2 pytz==2025.2
 PYTHONTZPATH="" python -m unittest discover -s tests -v
 ```
 

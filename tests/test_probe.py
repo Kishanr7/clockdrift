@@ -8,12 +8,27 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase, mock, skipUnless
 
+from zoneinfo import ZoneInfoNotFoundError
+
 import tzskew
-from tzskew import disagreement_spans, format_offset, probe_instants, python_environment
+from tzskew import (
+    disagreement_spans, format_offset, probe_instants, python_environment, python_zone,
+)
+
+try:
+    import pytz
+except ImportError:
+    pytz = None
 
 
 ROOT = Path(__file__).resolve().parents[1]
 STEP = timedelta(minutes=15)
+VANCOUVER_SPAN = {
+    "first_utc": "2026-11-01T09:00:00+00:00",
+    "last_utc": "2026-11-09T23:45:00+00:00",
+    "python_offset": "-08:00", "postgres_offset": "-07:00",
+    "samples": 828, "samples_on_other_date": 32,
+}
 
 
 def run_probe(*args, dsn=None):
@@ -105,6 +120,26 @@ class EnvironmentTests(TestCase):
         self.assertEqual(info["iana_version"], tzdata.IANA_VERSION)
 
 
+@skipUnless(pytz, "Install pytz")
+class PytzTests(TestCase):
+    def test_reports_pytz_release(self):
+        zone, info = python_zone("America/Vancouver", "pytz")
+        self.assertEqual(zone.zone, "America/Vancouver")
+        self.assertEqual(info["library"], "pytz")
+        self.assertEqual(info["tz_source"], "pytz package")
+        self.assertEqual(info["iana_version"], pytz.OLSON_VERSION)
+
+    def test_unknown_zone_is_reported_like_zoneinfo(self):
+        with self.assertRaises(ZoneInfoNotFoundError):
+            python_zone("Mars/Base", "pytz")
+
+    def test_converts_with_the_zone_rules(self):
+        # Plain datetime + pytz tzinfo would pick LMT; astimezone must not.
+        zone, _ = python_zone("America/Vancouver", "pytz")
+        local = datetime(2026, 7, 1, 12, tzinfo=UTC).astimezone(zone)
+        self.assertEqual(local.utcoffset(), timedelta(hours=-7))
+
+
 class ProbeCliTests(TestCase):
     def test_missing_connection_exits_two(self):
         result = run_probe("--zone", "UTC", "--start", "2026-01-01", "--end", "2026-01-02")
@@ -120,12 +155,20 @@ class ProbeCliTests(TestCase):
 
 @skipUnless(os.environ.get("TZSKEW_DSN"), "Set TZSKEW_DSN for PostgreSQL")
 class ProbePostgresTests(TestCase):
-    def probe(self, zone):
+    def probe(self, zone, *extra):
         result = run_probe(
-            "--zone", zone, "--start", "2026-10-25", "--end", "2026-11-10",
+            "--zone", zone, "--start", "2026-10-25", "--end", "2026-11-10", *extra,
             dsn=os.environ["TZSKEW_DSN"],
         )
         return result, json.loads(result.stdout) if result.stdout else None
+
+    @skipUnless(pytz and pytz.OLSON_VERSION == "2025b", "Install pytz==2025.2")
+    def test_pytz_rules_are_compared_too(self):
+        result, report = self.probe("America/Vancouver", "--python-engine", "pytz")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        python = report["environment"]["python"]
+        self.assertEqual((python["library"], python["iana_version"]), ("pytz", "2025b"))
+        self.assertEqual(report["disagreements"], [VANCOUVER_SPAN])
 
     def test_vancouver_rule_change_is_found_without_a_fixture(self):
         result, report = self.probe("America/Vancouver")
@@ -135,12 +178,7 @@ class ProbePostgresTests(TestCase):
         self.assertGreater(report["checked"], tzskew.BATCH_SIZE)
         self.assertEqual(report["environment"]["postgres"]["engine"], "postgres")
         # Old rules end PDT at 09:00 UTC on November 1; new rules keep -07:00.
-        self.assertEqual(report["disagreements"], [{
-            "first_utc": "2026-11-01T09:00:00+00:00",
-            "last_utc": "2026-11-09T23:45:00+00:00",
-            "python_offset": "-08:00", "postgres_offset": "-07:00",
-            "samples": 828, "samples_on_other_date": 32,
-        }])
+        self.assertEqual(report["disagreements"], [VANCOUVER_SPAN])
 
     def test_utc_agrees(self):
         result, report = self.probe("UTC")

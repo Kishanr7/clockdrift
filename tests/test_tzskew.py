@@ -5,7 +5,6 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from unittest import TestCase
-from zoneinfo import ZoneInfo
 
 from tzskew import compare, read_transactions
 
@@ -132,6 +131,6 @@ class PostgresTests(TestCase):
     def test_movement_at_end_of_second_batch(self):
         rows = read_transactions(EXAMPLE)
         first = [(str(index), rows[0][1]) for index in range(1001)]
-        report = compare(first + [rows[1]], ZoneInfo("America/Vancouver"), self.dsn)
+        report = compare(first + [rows[1]], "America/Vancouver", self.dsn)
         self.assertEqual(report["checked"], 1002)
         self.assertEqual([row["id"] for row in report["moved_transactions"]], ["txn-2"])
