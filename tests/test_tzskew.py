@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tomllib
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 
@@ -84,6 +85,13 @@ class CliTests(TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertIn("Check TZSKEW_DSN", result.stderr)
         self.assertNotIn("s3cret-value", result.stderr)
+
+    def test_version_matches_the_package(self):
+        with (ROOT / "pyproject.toml").open("rb") as stream:
+            version = tomllib.load(stream)["project"]["version"]
+        result = run_args("--version")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), f"tzskew {version}")
 
     def test_help_lists_every_command(self):
         result = run_args("--help")
