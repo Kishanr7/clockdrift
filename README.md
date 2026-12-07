@@ -34,7 +34,7 @@ Install tzskew into the application's own Python environment, so it checks the t
 ## Check your own transactions
 
 ```sh
-tzskew --zone America/Vancouver examples/vancouver.csv
+tzskew check --zone America/Vancouver examples/vancouver.csv
 ```
 
 Use a CSV with unique transaction IDs and ISO 8601 timestamps that include a UTC offset. The report includes those IDs and timestamps. Use representative synthetic data when publishing CI logs.
@@ -47,7 +47,7 @@ Run against PostgreSQL with IANA data **2026b or newer** for Vancouver. In the s
 
 ```sh
 python -m pip install tzdata==2025.2
-PYTHONTZPATH="" tzskew --zone America/Vancouver examples/vancouver.csv
+PYTHONTZPATH="" tzskew check --zone America/Vancouver examples/vancouver.csv
 ```
 
 The 07:30 UTC transaction lands on November 1 in Python and November 2 in PostgreSQL.
