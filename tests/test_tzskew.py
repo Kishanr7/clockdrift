@@ -6,7 +6,10 @@ import sys
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 
-from tzskew import compare, read_transactions
+import psycopg
+import psycopg.conninfo
+
+from tzskew import compare, postgres_error_message, read_transactions
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -40,6 +43,24 @@ class CsvTests(TestCase):
             return read_transactions(path)
 
 
+class ErrorMessageTests(TestCase):
+    def test_removes_every_spelling_of_the_password(self):
+        for dsn, secrets in [
+            ("host=db user=app password=kw-secret", ["kw-secret"]),
+            ("postgresql://app:p%40ss-secret@db/app", ["p%40ss-secret", "p@ss-secret"]),
+        ]:
+            with self.subTest(dsn=dsn):
+                error = psycopg.OperationalError(
+                    f"connection failed for {dsn} with {' and '.join(secrets)}\nFATAL: no"
+                )
+                message = postgres_error_message(error, dsn)
+                self.assertIn("(OperationalError): connection failed", message)
+                self.assertIn("FATAL: no", message)
+                self.assertNotIn("\n", message)
+                for secret in secrets:
+                    self.assertNotIn(secret, message)
+
+
 class CliTests(TestCase):
     def test_missing_connection_exits_two(self):
         result = run_cli("UTC", "")
@@ -47,14 +68,22 @@ class CliTests(TestCase):
         self.assertIn("TZSKEW_DSN", result.stderr)
         self.assertEqual(result.stdout, "")
 
-    def test_inaccessible_database_hides_connection_details(self):
+    def test_inaccessible_database_explains_without_password(self):
         result = run_cli(
             "UTC", "postgresql://nobody:test-secret@127.0.0.1:1/none"
         )
         self.assertEqual(result.returncode, 2)
-        self.assertIn("PostgreSQL connection or query failed", result.stderr)
+        self.assertRegex(
+            result.stderr, r"PostgreSQL connection or query failed \(\w+\): \S"
+        )
         self.assertNotIn("test-secret", result.stderr)
         self.assertEqual(result.stdout, "")
+
+    def test_malformed_connection_string_shows_no_detail(self):
+        result = run_cli("UTC", "host=localhost password=s3cret-value port")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("Check TZSKEW_DSN", result.stderr)
+        self.assertNotIn("s3cret-value", result.stderr)
 
     def test_help_lists_every_command(self):
         result = run_args("--help")
@@ -134,3 +163,10 @@ class PostgresTests(TestCase):
         report = compare(first + [rows[1]], "America/Vancouver", self.dsn)
         self.assertEqual(report["checked"], 1002)
         self.assertEqual([row["id"] for row in report["moved_transactions"]], ["txn-2"])
+
+    def test_wrong_password_is_named_but_not_shown(self):
+        dsn = psycopg.conninfo.make_conninfo(self.dsn, password="wrong-secret-value")
+        result = run_cli("UTC", dsn)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("password authentication failed", result.stderr)
+        self.assertNotIn("wrong-secret-value", result.stderr)
