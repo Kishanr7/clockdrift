@@ -11,9 +11,11 @@ import zoneinfo
 from collections import Counter
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import psycopg
+import psycopg.conninfo
 
 
 BATCH_SIZE = 1000
@@ -423,6 +425,33 @@ def baseline_command(options):
     return report, int(bool(report["moved_transactions"]))
 
 
+def dsn_secrets(dsn):
+    """Return the strings to hide from error messages, or None if unparseable."""
+    try:
+        params = psycopg.conninfo.conninfo_to_dict(dsn)
+    except psycopg.Error:
+        return None
+    secrets = {dsn, str(params.get("password") or "")}
+    try:
+        secrets.add(urlsplit(dsn).password or "")
+    except ValueError:
+        pass
+    return {secret for secret in secrets if secret}
+
+
+def postgres_error_message(exc, dsn):
+    kind = type(exc).__name__ + (f", SQLSTATE {exc.sqlstate}" if exc.sqlstate else "")
+    detail = " ".join(str(exc).split())
+    secrets = dsn_secrets(dsn)
+    # libpq can quote a malformed connection string, so only show the detail
+    # when the password can be found and removed.
+    if secrets is None or not detail:
+        return f"PostgreSQL connection or query failed ({kind}). Check TZSKEW_DSN."
+    for secret in sorted(secrets, key=len, reverse=True):
+        detail = detail.replace(secret, "***")
+    return f"PostgreSQL connection or query failed ({kind}): {detail}"
+
+
 def database_dsn():
     dsn = os.environ.get("TZSKEW_DSN")
     if not dsn:
@@ -521,8 +550,7 @@ def main(argv=None):
     except ZoneInfoNotFoundError:
         parser.exit(2, "tzskew: Unknown Python timezone. Use an IANA key such as America/Vancouver.\n")
     except psycopg.Error as exc:
-        code = f" (SQLSTATE {exc.sqlstate})" if exc.sqlstate else ""
-        parser.exit(2, f"tzskew: PostgreSQL connection or query failed{code}.\n")
+        parser.exit(2, f"tzskew: {postgres_error_message(exc, os.environ.get('TZSKEW_DSN', ''))}\n")
     except (OSError, ValueError, OverflowError, csv.Error) as exc:
         parser.exit(2, f"tzskew: {exc}\n")
 
