@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.5.0 (2026-12-07)
+
+### Added
+
+- Repeat `--zone` on `check` and `probe` to cover several reporting zones in one run. With several zones the output is `{"zones": [...], "reports": [...]}`, and the exit code is 1 if any zone disagrees. With one zone the report is unchanged.
+
+### Changed
+
+- Unknown-zone errors name the zone.
+- Timestamp errors say whether the value is a leap second, has no UTC offset, is not ISO 8601, or is out of range.
+- All inputs (zones, CSV, probe range) are checked before connecting to PostgreSQL.
+- The README installs from PyPI and links to the example fixtures.
+
 ## 0.4.0 (2026-12-07)
 
 ### Added
