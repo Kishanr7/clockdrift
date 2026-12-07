@@ -6,7 +6,7 @@ tzskew was called ClockDrift up to version 0.2.0. The name changed because `cloc
 
 ## Try it
 
-Requires Python 3.11+ and a reachable PostgreSQL instance. tzskew uses a read-only connection and needs no tables or schema setup. Pass the connection string through `TZSKEW_DSN`, ideally using your CI secret store. Connection and query errors show the database's message with the password removed. If the string cannot be parsed, only the error type is shown, because libpq may quote it. The blocks below use Bash.
+Requires Python 3.11+ and a reachable PostgreSQL instance. tzskew runs one read-only transaction and needs no tables or schema setup. It sets no startup options and prepares no statements, so it also works through PgBouncer in transaction mode. Pass the connection string through `TZSKEW_DSN`, ideally using your CI secret store. Connection and query errors show the database's message with the password removed. If the string cannot be parsed, only the error type is shown, because libpq may quote it. The blocks below use Bash.
 
 ```sh
 python -m pip install .

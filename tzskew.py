@@ -22,8 +22,9 @@ BATCH_SIZE = 1000
 MAX_PROBE_INSTANTS = 500_000
 
 # Keep the order of the CSV intact and bind all user inputs as values.
+# to_char gives YYYY-MM-DD whatever the server's DateStyle.
 REPORTING_DATES = """
-    SELECT ((instant AT TIME ZONE %s)::date)::text
+    SELECT to_char(instant AT TIME ZONE %s, 'YYYY-MM-DD')
     FROM unnest(%s::timestamptz[]) WITH ORDINALITY AS events(instant, position)
     ORDER BY position
 """
@@ -140,10 +141,12 @@ def local_date(instant, zone):
 def postgres_values(query, instants, zone, dsn):
     """Run ``query`` over the instants in batches and describe the server."""
     values = []
-    with psycopg.connect(
-        dsn, connect_timeout=5, options="-c default_transaction_read_only=on "
-        "-c statement_timeout=15000 -c DateStyle=ISO,YMD"
-    ) as connection:
+    # Connection poolers such as PgBouncer reject startup options and, in
+    # transaction mode, lose session settings and prepared statements. So use
+    # one read-only transaction with transaction-local settings, unprepared.
+    with psycopg.connect(dsn, connect_timeout=5, prepare_threshold=None) as connection:
+        connection.read_only = True
+        connection.execute("SET LOCAL statement_timeout = '15s'")
         for start in range(0, len(instants), BATCH_SIZE):
             rows = connection.execute(query, (zone, instants[start : start + BATCH_SIZE]))
             values.extend(value for (value,) in rows)
