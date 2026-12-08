@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.7.0
+
+- Compare business dates produced by heterogeneous systems with `compare_dates` in Python or `compare_spark_dates` on two PySpark DataFrames. Both identify moved dates, missing rows, duplicates, invalid IDs and null dates without CSV.
+- Use `check_events` to run the existing Python/PostgreSQL timezone check on in-memory events. The CLI and baseline formats are compatible with 0.6.0.
+
 ## 0.6.0 (2026-12-08)
 
 - Probe in batches with one read-only transaction per zone. Use `--step-seconds` for fine-grained checks and `--max-samples` to override the default 500,000 samples per zone.

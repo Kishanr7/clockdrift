@@ -9,6 +9,7 @@ import re
 import sys
 import zoneinfo
 from collections import Counter
+from collections.abc import Iterable
 from contextlib import closing, contextmanager
 from datetime import UTC, date, datetime, time, timedelta
 from importlib import metadata
@@ -19,6 +20,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import psycopg
 import psycopg.conninfo
+from tzskew_dates import compare_dates, compare_spark_dates
 
 
 BATCH_SIZE = 1000
@@ -267,6 +269,33 @@ def compare(transactions, key, dsn, library="zoneinfo"):
         "moved_transactions": moved,
         "changed_daily_counts": changed_days,
     }
+
+
+def check_events(events: Iterable[tuple[str, datetime]], *, zone: str,
+                 dsn: str | None = None, library: str = "zoneinfo") -> dict:
+    """Compare unique (ID, aware datetime) pairs with PostgreSQL, returning the check report.
+
+    Validates the full input before opening the read-only transaction. With no
+    explicit dsn, reads TZSKEW_DSN. Input and connection errors raise exceptions.
+    """
+    if library not in PYTHON_LIBRARIES:
+        raise ValueError(f"Unknown Python timezone library: {library!r}")
+    ids = set()
+    transactions = []
+    for key, instant in events:
+        if not isinstance(key, str) or not key.strip() or key in ids:
+            raise ValueError("Event IDs must be unique nonblank strings")
+        if not isinstance(instant, datetime) or instant.utcoffset() is None:
+            raise ValueError("Event timestamps must be timezone-aware datetimes")
+        ids.add(key)
+        transactions.append((key, instant.astimezone(UTC)))
+    if not transactions:
+        raise ValueError("Provide at least one event")
+    connection_string = database_dsn() if dsn is None else dsn
+    try:
+        return compare(transactions, zone, connection_string, library)
+    except psycopg.Error as exc:
+        raise RuntimeError(postgres_error_message(exc, connection_string)) from None
 
 
 def format_offset(seconds):

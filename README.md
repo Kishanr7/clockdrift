@@ -2,6 +2,8 @@
 
 Check whether Python and PostgreSQL put the same transactions into the same reporting day. tzskew reports which transactions moved and how daily counts change, so you can catch timezone rule differences before a runtime upgrade.
 
+For pipelines that already produce business dates, compare two Python datasets or two Spark DataFrames by transaction ID. Save the affected rows and use them to decide whether to publish the batch. See [Compare business dates in a pipeline](#compare-business-dates-in-a-pipeline).
+
 tzskew was called ClockDrift up to version 0.2.0. The name changed because `clockdrift` on PyPI belongs to an unrelated project, and because the tool checks timezone rules, not system clocks.
 
 ## Try it
@@ -62,6 +64,61 @@ Supply fractions on seconds, with values exactly representable in microseconds. 
 The shorter `tzskew --zone ZONE events.csv` also runs `check`. A CSV file named `check`, `probe` or `baseline` needs the explicit form, such as `tzskew check --zone ZONE probe`.
 
 A fixture only finds disagreements at the instants it contains. Transactions from last month will not show a rule change that starts next month, so run `probe` across the dates you will report on.
+
+## Compare business dates in a pipeline
+
+Read the same batch on both sides, using the business dates each system actually produced. For example, read approved dates from PostgreSQL over JDBC and candidate dates from staged Parquet using your existing Spark session.
+
+```python
+from tzskew import compare_spark_dates
+
+reference = spark.read.jdbc(jdbc_url, "reporting.approved_batch", properties=jdbc_properties)
+candidate = spark.read.parquet(staged_batch_path)
+issues = compare_spark_dates(
+    reference, candidate,
+    id_col="transaction_id", candidate_id="event_id",
+    reference_date="approved_date", candidate_date="business_date",
+)
+
+# Supply a fresh path per run. Gate on the exact output saved.
+issues.write.parquet(audit_run_path)
+if not spark.read.parquet(audit_run_path).isEmpty():
+    raise RuntimeError(f"Business-date validation failed. Review {audit_run_path}")
+# Publish the validated batch here.
+```
+
+`compare_spark_dates` returns a lazy Spark DataFrame with one row per affected ID. Defaults are `id` and `business_date` on both sides. ID columns must have the same string or integral Spark type. Both date columns must have `DateType`. Derive each side's dates using its actual session settings and business cutoff. The comparison uses Spark SQL expressions and works with any two DataFrames. Install plain `tzskew` on clusters with PySpark already installed, or `tzskew[spark]` for a standalone PySpark environment.
+
+| Output | Meaning |
+| --- | --- |
+| `id`, `reference_date`, `candidate_date` | A date is populated when that side has exactly one row with a known date. |
+| `reference_count`, `candidate_count` | Number of input rows with this ID on each side. |
+| `reason` | First applicable issue in order: `invalid_id` (null or blank), `duplicate_id`, `missing_reference`, `missing_candidate`, `null_date`, `date_changed`. |
+
+Agreement gives zero issues. Two empty inputs also agree, so check expected batch volume separately if required. Join `date_changed` IDs to the amounts in the staged batch to quantify their impact. Reconcile missing and duplicate keys separately.
+
+### Python API
+
+```python
+from datetime import UTC, date, datetime
+from tzskew import check_events, compare_dates
+
+# Compare dates already calculated by any two systems.
+approved = [("txn-2", date(2026, 11, 1))]
+actual = [("txn-2", date(2026, 11, 2))]
+issues = compare_dates(approved, actual)
+assert issues[0]["reason"] == "date_changed"
+
+# Compare Python's timezone conversion with PostgreSQL on the same timestamps.
+events = [("txn-2", datetime(2026, 11, 2, 7, 30, tzinfo=UTC))]
+report = check_events(events, zone="America/Vancouver")  # reads TZSKEW_DSN
+if report["moved_transactions"]:
+    raise RuntimeError("Python and PostgreSQL assigned different reporting dates")
+```
+
+`compare_dates(reference, candidate)` accepts iterables of `(id, date)` pairs and returns an in-memory list with the same issue fields as the Spark API. Use one integer or string ID type across both inputs and `datetime.date` values or `None`. Issue order is unspecified. Neither business-date API needs a database connection of its own.
+
+`check_events` validates a nonempty iterable of unique, nonblank string IDs and aware datetimes, normalizes the timestamps to UTC, and returns the CLI `check` report as a dictionary. Pass `dsn=` to supply a connection string or `library="pytz"` to select pytz. Database failures raise `RuntimeError`.
 
 ## Reproduce a reporting-day mismatch
 
