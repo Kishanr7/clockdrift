@@ -221,18 +221,10 @@ def postgres_transaction(connection):
 @contextmanager
 def postgres_samples(query, instants, zone, dsn):
     """Yield ordered (instant, value) pairs while the transaction is open."""
-    def samples(connection, info):
+    def samples(connection):
         remaining = iter(instants)
         while batch := list(islice(remaining, BATCH_SIZE)):
-            try:
-                rows = connection.execute(query, (zone, batch))
-            except psycopg.Error as exc:
-                message = exc.diag.message_primary or str(exc)
-                # 22023 covers other parameter errors too. A localized message
-                # that does not match falls through to the fatal path (CLI exit 2).
-                if exc.sqlstate == "22023" and message == f'time zone "{zone}" not recognized':
-                    raise PostgresZoneNotRecognized(zone, info) from None
-                raise
+            rows = connection.execute(query, (zone, batch))
             for instant, (value,) in zip(batch, rows, strict=True):
                 yield instant, value
 
@@ -240,6 +232,11 @@ def postgres_samples(query, instants, zone, dsn):
     # pass a DSN and own a connection for just this transaction.
     session = postgres_connection(dsn) if isinstance(dsn, str) else nullcontext(dsn)
     with session as connection, postgres_transaction(connection) as info:
+        # Keep 22023 handling confined to the dedicated zone validation query.
+        try:
+            connection.execute("SELECT now() AT TIME ZONE %s", (zone,))
+        except psycopg.errors.InvalidParameterValue:
+            raise PostgresZoneNotRecognized(zone, info) from None
         if "/" not in zone:
             row = connection.execute(
                 "SELECT abbrev FROM pg_catalog.pg_timezone_abbrevs WHERE abbrev = %s",
@@ -247,7 +244,7 @@ def postgres_samples(query, instants, zone, dsn):
             ).fetchone()
             if row:
                 info["timezone_abbreviation"] = row[0]
-        yield samples(connection, info), info
+        yield samples(connection), info
 
 
 def postgres_values(query, instants, zone, dsn):
@@ -465,15 +462,20 @@ def probe_command(options):
     start = options.start or datetime.now(UTC).date()
     end = options.end or start + timedelta(days=731)
     if options.step_seconds is None:
-        if not 1 <= options.step_minutes <= 1440:
+        minutes = options.step_minutes
+        if minutes is None:
+            minutes = 60 if inventory else 15
+        if not 1 <= minutes <= 1440:
             raise ValueError("--step-minutes must be between 1 and 1440")
-        spacing = {"step_minutes": options.step_minutes}
-        step = timedelta(minutes=options.step_minutes)
+        spacing = {"step_minutes": minutes}
+        step = timedelta(minutes=minutes)
+        step_label = f"{minutes} min"
     else:
         if not 1 <= options.step_seconds <= 86400:
             raise ValueError("--step-seconds must be between 1 and 86400")
         spacing = {"step_seconds": options.step_seconds}
         step = timedelta(seconds=options.step_seconds)
+        step_label = f"{options.step_seconds} sec"
     count = probe_count(start, end, step, options.max_samples)
     dsn = database_dsn()
     reports = []
@@ -483,6 +485,11 @@ def probe_command(options):
                 rows = connection.execute("SELECT name FROM pg_catalog.pg_timezone_names")
                 postgres_names = {name for (name,) in rows}
             zones = sorted((python_names | postgres_names) - {"localtime", "posixrules"})
+            print(
+                f"tzskew: probing {len(zones)} zones x {count} samples "
+                f"(~{len(zones) * count} total) at {step_label}",
+                file=sys.stderr,
+            )
         for key in zones:
             if inventory and key not in python_names:
                 reports.append({"zone": key, "python_recognizes_zone": False})
@@ -754,8 +761,8 @@ def build_parser():
     )
     spacing = probe.add_mutually_exclusive_group()
     spacing.add_argument(
-        "--step-minutes", type=int, default=15,
-        metavar="1-1440", help="Grid spacing (default: 15)",
+        "--step-minutes", type=int,
+        metavar="1-1440", help="Grid spacing (default: 15, or 60 for --zone all)",
     )
     spacing.add_argument(
         "--step-seconds", type=int, metavar="1-86400",

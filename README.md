@@ -56,10 +56,12 @@ Multi-zone output contains `zones`, `reports` and `summary`. Explicit names keep
 To inventory all names, run:
 
 ```sh
-tzskew probe --zone all --start 2026-12-08 --step-minutes 60
+tzskew probe --zone all --start 2026-12-08
 ```
 
-Use `all` by itself on `probe`. It sorts the union of names from the selected Python engine and PostgreSQL's `pg_timezone_names`, excluding `localtime` and `posixrules`. The inventory tries every remaining Python name in PostgreSQL. Names the server accepts only as abbreviations are probed and carry `environment.postgres.timezone_abbreviation`. Rejected names get `postgres_recognizes_zone: false`. PostgreSQL catalog names unknown to Python get `{"zone": "...", "python_recognizes_zone": false}`. An hourly step is recommended for this broad scan. The default remains 15 minutes.
+Use `all` by itself on `probe`. It sorts the union of names from the selected Python engine and PostgreSQL's `pg_timezone_names`, excluding `localtime` and `posixrules`. The inventory tries every remaining Python name in PostgreSQL. Names the server accepts only as abbreviations are probed and carry `environment.postgres.timezone_abbreviation`. Rejected names get `postgres_recognizes_zone: false`. PostgreSQL catalog names unknown to Python get `{"zone": "...", "python_recognizes_zone": false}`.
+
+Inventory mode defaults to a 60-minute step. Explicit zones default to 15 minutes. Use `--step-minutes` or `--step-seconds` to override either default. Before sampling, inventory mode prints one estimate to stderr based on the full list of names. The actual sample count can be lower when a name is unsupported. Stdout contains the JSON report.
 
 ## Check your own transactions
 
@@ -205,3 +207,5 @@ PYTHONTZPATH="" python -m unittest discover -s tests -v
 ```
 
 Set `TZSKEW_DSN` to run the integration tests. Their Vancouver expectations require PostgreSQL with the updated timezone rules described above.
+
+CI pins the Linux/amd64 PostgreSQL image by digest in [.github/workflows/test.yml](.github/workflows/test.yml). A rebuilt image can include newer Debian timezone data and change the expected disagreements or spans. Review and update the digest and timezone-dependent test expectations together in the same PR.
