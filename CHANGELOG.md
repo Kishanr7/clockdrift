@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.0 (2026-12-08)
+
+- Probe in batches with one read-only transaction per zone. Use `--step-seconds` for fine-grained checks and `--max-samples` to override the default 500,000 samples per zone.
+- Report when the PostgreSQL server recognizes a zone name as an abbreviation. CSV checks use less memory when reading fixtures and comparing reporting dates.
+- Reject invalid numeric offsets, unsupported fractional hours or minutes, and nonzero precision beyond microseconds. Preserve exact subsecond offsets.
+- Support SQL_ASCII clients and redact passwords before normalizing whitespace in database errors.
+- Reject duplicate keys in baseline JSON. Use the selected Python timezone engine during capture and report a pytz data-directory override.
+
 ## 0.5.0 (2026-12-07)
 
 ### Added

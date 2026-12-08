@@ -31,7 +31,13 @@ Install tzskew into the application's own Python environment, so it checks the t
 
 `samples_on_other_date` counts the samples that land on a different local date. A span can have offsets that disagree while every sample keeps its date. That is still a rule difference, and the exit code is still **1**.
 
-A probe can miss a disagreement between samples. Each zone uses the same grid, limited to 500,000 instants. Use a geographic zone such as `Europe/Paris` when checking regional rules. PostgreSQL can interpret a short name such as `CET` as a fixed offset even when Python applies summer time.
+A probe can miss a disagreement between samples. For a suspected transition, narrow the date range and set `--step-seconds` (1–86,400). The default limit is 500,000 samples per zone. Use `--max-samples` to set a different budget. The probe reads each grid in batches of 1,000 and retains the disagreement spans. A finer grid increases database work for each zone.
+
+```sh
+tzskew probe --zone Europe/Paris --start 2026-10-24 --end 2026-10-26 --step-seconds 1
+```
+
+Reports show the spacing in `step_seconds` when using this option. The default and `--step-minutes` continue to report `step_minutes`.
 
 ## Several reporting zones
 
@@ -51,7 +57,7 @@ tzskew check --zone America/Vancouver examples/vancouver.csv
 
 Use a CSV with unique transaction IDs and ISO 8601 timestamps that include a UTC offset. The report includes those IDs and timestamps. Use representative synthetic data when publishing CI logs. Leap seconds (`23:59:60`) are rejected, because Python datetimes cannot represent them.
 
-Supply fractions on seconds, with values exactly representable in microseconds. Extra trailing zeros are accepted. Fixtures and reports are held in memory.
+Supply fractions on seconds, with values exactly representable in microseconds. Extra trailing zeros are accepted. `check` compares dates in batches. The validated fixture and the reports for all requested zones still need to fit in memory. Baseline capture and comparison also hold the fixture and snapshot in memory.
 
 The shorter `tzskew --zone ZONE events.csv` also runs `check`. A CSV file named `check`, `probe` or `baseline` needs the explicit form, such as `tzskew check --zone ZONE probe`.
 
@@ -83,6 +89,10 @@ Every report has an `environment` section, so a failure says which side to updat
 
 - **Python:** `tz_source` is the system directory `zoneinfo` loaded the zone from, or `tzdata package`. `iana_version` is the IANA release, read from the package or from the directory's `tzdata.zi` or `+VERSION` file. It is `null` when the directory records no release.
 - **PostgreSQL:** `server_version` is the server build. PostgreSQL has no SQL function that returns its IANA release. Distribution builds, including the official Docker images, usually read the operating system's tzdata, so update that package rather than PostgreSQL itself.
+
+For a short zone name, `environment.postgres.timezone_abbreviation` records the matching entry in the server's active abbreviation table, when present. PostgreSQL can interpret `CET` as a fixed offset while Python applies summer time. Use the exact name your application uses to reproduce its behavior, or a geographic zone such as `Europe/Paris` to compare regional rules. The diagnostic leaves exit codes unchanged.
+
+To decide which reporting dates are correct for your business, compare each engine against approved dates using `baseline capture --dates` and `baseline compare --engine`.
 
 ## pytz and other timezone libraries
 

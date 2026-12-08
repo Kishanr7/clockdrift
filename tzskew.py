@@ -9,7 +9,7 @@ import re
 import sys
 import zoneinfo
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import UTC, date, datetime, time, timedelta
 from importlib import metadata
 from itertools import islice
@@ -116,19 +116,18 @@ def read_events(path, *, include_amounts=False):
     if include_amounts:
         headers.append(["id", "timestamp", "amount_minor"])
     events = {}
-    for line, (transaction_id, timestamp, *amount) in csv_records(path, headers):
-        instant = parse_timestamp(timestamp, line)
-        if amount and not re.fullmatch(r"[+-]?[0-9]+", amount[0]):
-            raise ValueError(f"CSV line {line} requires an integer amount_minor")
-        events[transaction_id] = (instant, int(amount[0]) if amount else None)
+    with closing(csv_records(path, headers)) as records:
+        for line, (transaction_id, timestamp, *amount) in records:
+            instant = parse_timestamp(timestamp, line)
+            if amount and not re.fullmatch(r"[+-]?[0-9]+", amount[0]):
+                raise ValueError(f"CSV line {line} requires an integer amount_minor")
+            events[transaction_id] = (instant, int(amount[0]) if amount else None)
     return events
 
 
 def read_transactions(path):
-    return [
-        (key, parse_timestamp(timestamp, line))
-        for line, (key, timestamp) in csv_records(path, [["id", "timestamp"]])
-    ]
+    with closing(csv_records(path, [["id", "timestamp"]])) as records:
+        return [(key, parse_timestamp(timestamp, line)) for line, (key, timestamp) in records]
 
 
 def system_tz_version(directory):
@@ -437,10 +436,8 @@ def check_date_ids(dates, events):
 def reporting_dates(args, events, zone):
     """Return (source, environment, dates) for the selected source."""
     if args.dates:
-        dates = {
-            key: iso_date(value)
-            for _, (key, value) in csv_records(args.dates, [["id", "reporting_date"]])
-        }
+        with closing(csv_records(args.dates, [["id", "reporting_date"]])) as records:
+            dates = {key: iso_date(value) for _, (key, value) in records}
         check_date_ids(dates, events)
         return "csv", None, dates
 
