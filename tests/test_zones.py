@@ -140,8 +140,10 @@ class ZoneErrorTests(TestCase):
         connect.return_value.__enter__.return_value = self.connection
         self.connect = connect
         self.enterContext(mock.patch.dict(os.environ, TZSKEW_DSN="host=db password=test-secret"))
-        self.failure = errors.InvalidParameterValue('time zone "US/Eastern" not recognized')
-        self.queried = []
+        self.validation_failure = errors.InvalidParameterValue('zone horaire « US/Eastern » non reconnue')
+        self.sampling_failure = None
+        self.validated = []
+        self.sampled = []
         self.connection.execute.side_effect = self.execute
 
     def execute(self, query, params=None):
@@ -149,13 +151,18 @@ class ZoneErrorTests(TestCase):
             return mock.Mock(fetchone=lambda: ("stand-in",))
         if query == "SELECT name FROM pg_catalog.pg_timezone_names":
             return [(name,) for name in ("UTC", "Server/Only", "localtime")]
+        if query == "SELECT now() AT TIME ZONE %s":
+            (zone,) = params
+            self.validated.append(zone)
+            if zone == "US/Eastern":
+                raise self.validation_failure
         if "pg_catalog.pg_timezone_abbrevs" in query and params == ("CET",):
             return mock.Mock(fetchone=lambda: ("CET",))
         if query == tzskew.UTC_OFFSETS or query == tzskew.REPORTING_DATES:
             zone, batch = params
-            self.queried.append(zone)
-            if zone == "US/Eastern":
-                raise self.failure
+            self.sampled.append(zone)
+            if self.sampling_failure is not None:
+                raise self.sampling_failure
             if query == tzskew.UTC_OFFSETS:
                 return [(3600 if zone == "CET" else 0,) for _ in batch]
             return [(instant.date().isoformat(),) for instant in batch]
@@ -166,13 +173,17 @@ class ZoneErrorTests(TestCase):
             status = tzskew.main(list(args))
         return status, json.loads(out.getvalue())
 
-    def test_only_unknown_zone_error_becomes_a_finding(self):
+    def test_localized_invalid_parameter_during_validation_is_a_finding(self):
         for command in (["probe", *RANGE], ["check", str(EXAMPLE)]):
             with self.subTest(command=command):
                 self.connect.reset_mock()
+                self.validated.clear()
+                self.sampled.clear()
                 status, result = self.run_report(*command, "--zone", "US/Eastern", "--zone", "UTC")
                 self.connect.assert_called_once()
                 self.assertEqual(self.connection.transaction.call_count, 2)
+                self.assertEqual(self.validated, ["US/Eastern", "UTC"])
+                self.assertEqual(self.sampled, ["UTC"])
                 self.assertEqual(status, 1)
                 missing, utc = result["reports"]
                 self.assertFalse(missing["postgres_recognizes_zone"])
@@ -185,17 +196,26 @@ class ZoneErrorTests(TestCase):
                     "python_unrecognized": [], "disagreeing": [],
                 })
 
-    def test_other_database_errors_remain_fatal_and_redacted(self):
-        for error in (errors.InvalidParameterValue("unrelated test-secret"),
-                      errors.InsufficientPrivilege('time zone "US/Eastern" not recognized')):
-            self.failure = error
-            with (self.subTest(error=error), contextlib.redirect_stdout(io.StringIO()) as out,
-                  contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit) as raised):
-                tzskew.main(["probe", "--zone", "US/Eastern", *RANGE])
-            self.assertEqual(raised.exception.code, 2)
-            self.assertEqual(out.getvalue(), "")
-            self.assertIn(error.sqlstate, err.getvalue())
-            self.assertNotIn("test-secret", err.getvalue())
+    def assert_fatal_and_redacted(self, zone, error):
+        with (contextlib.redirect_stdout(io.StringIO()) as out,
+              contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit) as raised):
+            tzskew.main(["probe", "--zone", zone, *RANGE])
+        self.assertEqual(raised.exception.code, 2)
+        self.assertEqual(out.getvalue(), "")
+        self.assertIn(error.sqlstate, err.getvalue())
+        self.assertNotIn("test-secret", err.getvalue())
+        self.assertIn("***", err.getvalue())
+
+    def test_invalid_parameter_during_sampling_is_fatal_after_validation(self):
+        self.sampling_failure = errors.InvalidParameterValue('time zone "UTC" not recognized\nDETAIL: test-secret')
+        self.assert_fatal_and_redacted("UTC", self.sampling_failure)
+        self.assertEqual(self.validated, ["UTC"])
+        self.assertEqual(self.sampled, ["UTC"])
+
+    def test_other_validation_errors_remain_fatal(self):
+        self.validation_failure = errors.InsufficientPrivilege("test-secret")
+        self.assert_fatal_and_redacted("US/Eastern", self.validation_failure)
+        self.assertEqual(self.sampled, [])
 
     def test_all_mixed_with_explicit_zone_fails_before_connecting(self):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as raised:
@@ -217,10 +237,13 @@ class ZoneErrorTests(TestCase):
               mock.patch.object(tzskew, "pytz_module", return_value=fake_pytz)):
             fake_pytz.timezone.side_effect = ZoneInfo
             for engine in ("zoneinfo", "pytz"):
-                self.queried.clear()
-                status, result = self.run_report("probe", "--zone", "all", "--python-engine", engine, *RANGE)
+                self.validated.clear()
+                self.sampled.clear()
+                with contextlib.redirect_stderr(io.StringIO()):
+                    status, result = self.run_report("probe", "--zone", "all", "--python-engine", engine, *RANGE)
                 self.assertEqual(status, 1)
-                self.assertEqual(self.queried, ["CET", "US/Eastern", "UTC"])
+                self.assertEqual(self.validated, ["CET", "US/Eastern", "UTC"])
+                self.assertEqual(self.sampled, ["CET", "UTC"])
                 self.assertEqual(result["zones"], ["CET", "Server/Only", "US/Eastern", "UTC"])
                 cet, server_only, rejected, _ = result["reports"]
                 self.assertTrue(cet["postgres_recognizes_zone"])
@@ -231,6 +254,31 @@ class ZoneErrorTests(TestCase):
                     "zones": 4, "agree": 1, "disagree": 3, "postgres_unrecognized": ["US/Eastern"],
                     "python_unrecognized": ["Server/Only"], "disagreeing": ["CET"],
                 })
+
+    def test_inventory_steps_and_estimate_keep_stdout_as_json(self):
+        for args, field, step, count, label in (
+            ([], "step_minutes", 60, 24, "60 min"),
+            (["--step-minutes", "15"], "step_minutes", 15, 96, "15 min"),
+            (["--step-seconds", "1200"], "step_seconds", 1200, 72, "1200 sec"),
+        ):
+            with (self.subTest(args=args), contextlib.redirect_stderr(io.StringIO()) as err,
+                  mock.patch.object(tzskew.zoneinfo, "available_timezones", return_value={"UTC"})):
+                status, result = self.run_report("probe", "--zone", "all", *RANGE, *args)
+            self.assertEqual(status, 1)
+            self.assertEqual(set(result), {"zones", "reports", "summary"})
+            self.assertEqual(result["zones"], ["Server/Only", "UTC"])
+            utc = result["reports"][1]
+            self.assertEqual((utc[field], utc["checked"]), (step, count))
+            self.assertEqual(err.getvalue(), f"tzskew: probing 2 zones x {count} samples (~{2 * count} total) at {label}\n")
+
+    def test_explicit_zones_keep_default_step_and_emit_no_estimate(self):
+        for zones in (["--zone", "UTC"], ["--zone", "UTC", "--zone", "Etc/UTC"]):
+            with self.subTest(zones=zones), contextlib.redirect_stderr(io.StringIO()) as err:
+                status, result = self.run_report("probe", *zones, *RANGE)
+            self.assertEqual(status, 0)
+            self.assertEqual(err.getvalue(), "")
+            for report in result.get("reports", [result]):
+                self.assertEqual((report["step_minutes"], report["checked"]), (15, 96))
 
 
 @skipUnless(os.environ.get("TZSKEW_DSN"), "Set TZSKEW_DSN for PostgreSQL")

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.1
+
+- Validate the zone in PostgreSQL before sampling. Unsupported zones are reported regardless of error-message language. Errors during sampling still fail the run.
+- Default `probe --zone all` to hourly sampling and print its estimated sample count to stderr. Explicit step arguments override the default.
+- Pin the PostgreSQL CI image by digest to keep timezone-dependent test results reproducible.
+
 ## 0.8.0
 
 - `check`, `check_events` and `probe` report whether PostgreSQL recognizes each zone. An unsupported zone sets the CLI exit code to 1 and subsequent zones still run. PostgreSQL baselines require actual dates and explain unsupported zones with exit 2.

@@ -17,7 +17,9 @@ jobs:
             pyspark: "4.3.0"
     services:
       postgres:
-        image: postgres:18.7
+        # Linux/amd64, Debian tzdata 2026f-0+deb13u1. Rebuilds with newer IANA
+        # data can change expected timezone differences and spans without source changes.
+        image: postgres:18.7@sha256:32f5fdbf4d27ebe0d4552313126a593400f40b21bff207e43617b2305838bce3
         env:
           POSTGRES_PASSWORD: tzskew-ci
         ports:
