@@ -202,6 +202,7 @@ class ProbePostgresTests(TestCase):
         self.assertEqual(report["checked"], 16 * 96)
         self.assertGreater(report["checked"], tzskew.BATCH_SIZE)
         self.assertEqual(report["environment"]["postgres"]["engine"], "postgres")
+        self.assertNotIn("timezone_abbreviation", report["environment"]["postgres"])
         # Old rules end PDT at 09:00 UTC on November 1; new rules keep -07:00.
         self.assertEqual(report["disagreements"], [VANCOUVER_SPAN])
 
@@ -209,3 +210,9 @@ class ProbePostgresTests(TestCase):
         result, report = self.probe("UTC")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(report["disagreements"], [])
+
+    def test_server_recognizes_cet_abbreviation(self):
+        result, report = self.probe("CET", "--start", "2026-07-01", "--end", "2026-07-02")
+        self.assertIn(result.returncode, (0, 1), result.stderr)
+        self.assertEqual(report["zone"], "CET")
+        self.assertEqual(report["environment"]["postgres"]["timezone_abbreviation"], "CET")

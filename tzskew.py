@@ -38,7 +38,7 @@ REPORTING_DATES = """
 # UTC offsets in seconds, so a rule change shows up even when no date moves.
 UTC_OFFSETS = """
     SELECT extract(
-        epoch FROM (instant AT TIME ZONE %s) - (instant AT TIME ZONE 'UTC')
+        epoch FROM (instant AT TIME ZONE %s) - (instant AT TIME ZONE INTERVAL '00:00')
     )::integer
     FROM unnest(%s::timestamptz[]) WITH ORDINALITY AS events(instant, position)
     ORDER BY position
@@ -125,7 +125,10 @@ def read_events(path, *, include_amounts=False):
 
 
 def read_transactions(path):
-    return [(key, instant) for key, (instant, _) in read_events(path).items()]
+    return [
+        (key, parse_timestamp(timestamp, line))
+        for line, (key, timestamp) in csv_records(path, [["id", "timestamp"]])
+    ]
 
 
 def system_tz_version(directory):
@@ -206,7 +209,15 @@ def postgres_samples(query, instants, zone, dsn):
         connection.execute("SET LOCAL statement_timeout = '15s'")
         connection.execute("SET LOCAL client_encoding = 'UTF8'")
         (version,) = connection.execute("SHOW server_version").fetchone()
-        yield samples(connection), {"engine": "postgres", "server_version": version}
+        info = {"engine": "postgres", "server_version": version}
+        if "/" not in zone:
+            row = connection.execute(
+                "SELECT abbrev FROM pg_catalog.pg_timezone_abbrevs WHERE abbrev = %s",
+                (zone.upper(),),
+            ).fetchone()
+            if row:
+                info["timezone_abbreviation"] = row[0]
+        yield samples(connection), info
 
 
 def postgres_values(query, instants, zone, dsn):
@@ -216,30 +227,29 @@ def postgres_values(query, instants, zone, dsn):
 
 def postgres_reporting_dates(transactions, zone, dsn):
     return postgres_values(
-        REPORTING_DATES, [instant for _, instant in transactions], zone, dsn
+        REPORTING_DATES, (instant for _, instant in transactions), zone, dsn
     )
 
 
 def compare(transactions, key, dsn, library="zoneinfo"):
     zone, python_info = python_zone(key, library)
-    python_dates = [local_date(instant, zone) for _, instant in transactions]
-    postgres_dates, postgres_info = postgres_reporting_dates(transactions, key, dsn)
 
     python_counts = Counter()
     postgres_counts = Counter()
     moved = []
-    for (transaction_id, instant), python_day, postgres_day in zip(
-        transactions, python_dates, postgres_dates, strict=True
-    ):
-        python_counts[python_day] += 1
-        postgres_counts[postgres_day] += 1
-        if python_day != postgres_day:
-            moved.append({
-                "id": transaction_id,
-                "timestamp_utc": instant.isoformat(),
-                "python_date": python_day,
-                "postgres_date": postgres_day,
-            })
+    instants = (instant for _, instant in transactions)
+    with postgres_samples(REPORTING_DATES, instants, key, dsn) as (samples, postgres_info):
+        for (transaction_id, _), (instant, postgres_day) in zip(transactions, samples, strict=True):
+            python_day = local_date(instant, zone)
+            python_counts[python_day] += 1
+            postgres_counts[postgres_day] += 1
+            if python_day != postgres_day:
+                moved.append({
+                    "id": transaction_id,
+                    "timestamp_utc": instant.isoformat(),
+                    "python_date": python_day,
+                    "postgres_date": postgres_day,
+                })
 
     changed_days = []
     for day in sorted(python_counts.keys() | postgres_counts.keys()):
