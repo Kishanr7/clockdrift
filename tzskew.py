@@ -22,6 +22,9 @@ import psycopg.conninfo
 BATCH_SIZE = 1000
 MAX_PROBE_INSTANTS = 500_000
 
+# Calendar and ISO week dates accepted by datetime.fromisoformat().
+ISO_DATE_PREFIX = re.compile(r"^[0-9]{4}(?:-?W[0-9]{2}(?:-?[0-9])?|-?[0-9]{2}-?[0-9]{2}).", re.S)
+
 # Keep the order of the CSV intact and bind all user inputs as values.
 # to_char gives YYYY-MM-DD whatever the server's DateStyle.
 REPORTING_DATES = """
@@ -75,8 +78,33 @@ def parse_timestamp(text, line):
         raise ValueError(
             f"CSV line {line} requires a timestamp with a UTC offset, such as Z or -07:00"
         )
+    # fromisoformat can truncate fractions, treat fractional hours as seconds,
+    # and carry invalid offset minutes into the preceding hour.
+    clock = ISO_DATE_PREFIX.sub("", text, count=1).removesuffix("Z")
+    wall_time, *offset_parts = re.split(r"([+-])", clock, maxsplit=1)
+
+    def clock_fields(part):
+        digits, _, fraction = part.replace(":", "").replace(",", ".").partition(".")
+        if fraction and len(digits) != 6:
+            raise ValueError(f"CSV line {line} requires fractions to follow whole seconds")
+        if fraction[6:].strip("0"):
+            raise ValueError(f"CSV line {line} exceeds microsecond precision")
+        return digits.ljust(6, "0"), fraction
+
+    clock_fields(wall_time)
+    offset = instant.utcoffset()
+    if offset_parts:
+        sign, offset_text = offset_parts
+        digits, fraction = clock_fields(offset_text)
+        if int(digits[2:4]) >= 60 or int(digits[4:6]) >= 60:
+            raise ValueError(f"CSV line {line} has an invalid UTC offset")
+        # Some supported Python versions discard fractional offsets below 1s.
+        if digits == "000000" and fraction:
+            offset = timedelta(microseconds=int(fraction[:6].ljust(6, "0")))
+            if sign == "-":
+                offset = -offset
     try:
-        return instant.astimezone(UTC)
+        return instant.replace(tzinfo=UTC) - offset
     except OverflowError:
         raise ValueError(f"CSV line {line} has a timestamp outside the supported range") from None
 
@@ -145,10 +173,11 @@ def python_zone(key, library="zoneinfo"):
         zone = pytz.timezone(key)
     except pytz.UnknownTimeZoneError:
         raise ZoneInfoNotFoundError(key) from None
-    # pytz bundles its own copy of the IANA rules, independent of zoneinfo.
+    directory = os.environ.get("PYTZ_TZDATADIR")
     return zone, {
         "engine": "python", "library": "pytz", "python_version": sys.version.split()[0],
-        "tz_source": "pytz package", "iana_version": pytz.OLSON_VERSION,
+        "tz_source": "pytz package" if directory is None else os.path.abspath(directory),
+        "iana_version": pytz.OLSON_VERSION if directory is None else system_tz_version(directory),
     }
 
 
@@ -166,6 +195,7 @@ def postgres_values(query, instants, zone, dsn):
     with psycopg.connect(dsn, connect_timeout=5, prepare_threshold=None) as connection:
         connection.read_only = True
         connection.execute("SET LOCAL statement_timeout = '15s'")
+        connection.execute("SET LOCAL client_encoding = 'UTF8'")
         for start in range(0, len(instants), BATCH_SIZE):
             rows = connection.execute(query, (zone, instants[start : start + BATCH_SIZE]))
             values.extend(value for (value,) in rows)
@@ -386,7 +416,13 @@ def reporting_dates(args, events, zone):
 
 
 def load_baseline(path):
-    snapshot = json.loads(path.read_text(encoding="utf-8-sig"))
+    def unique_keys(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("Duplicate key in tzskew baseline")
+        return result
+
+    snapshot = json.loads(path.read_text(encoding="utf-8-sig"), object_pairs_hook=unique_keys)
     if not (
         isinstance(snapshot, dict)
         and type(snapshot.get("schema_version")) is int
@@ -459,8 +495,9 @@ def baseline_command(options):
     events = read_events(options.csv, include_amounts=True)
     digest = fixture_digest(events)
     if options.step == "capture":
-        # Confirm the label is an IANA timezone even when dates come from a CSV.
-        python_zone(options.zone)
+        # Python engines validate the key with their own timezone data.
+        if options.dates or options.engine == "postgres":
+            python_zone(options.zone)
         source, environment, dates = reporting_dates(options, events, options.zone)
         return {
             "schema_version": 1, "zone": options.zone, "source": source,
@@ -493,7 +530,7 @@ def dsn_secrets(dsn):
 
 def postgres_error_message(exc, dsn):
     kind = type(exc).__name__ + (f", SQLSTATE {exc.sqlstate}" if exc.sqlstate else "")
-    detail = " ".join(str(exc).split())
+    detail = str(exc)
     secrets = dsn_secrets(dsn)
     # libpq can quote a malformed connection string, so only show the detail
     # when the password can be found and removed.
@@ -501,6 +538,7 @@ def postgres_error_message(exc, dsn):
         return f"PostgreSQL connection or query failed ({kind}). Check TZSKEW_DSN."
     for secret in sorted(secrets, key=len, reverse=True):
         detail = detail.replace(secret, "***")
+    detail = " ".join(detail.split())
     return f"PostgreSQL connection or query failed ({kind}): {detail}"
 
 

@@ -118,6 +118,20 @@ class BaselineTests(TestCase):
         self.assertEqual(report["before_environment"], baseline["environment"])
         self.assertEqual(report["after_environment"], baseline["environment"])
 
+    def test_rejects_duplicate_dates_in_baseline(self):
+        self.capture(VANCOUVER)
+        snapshot = self.baseline.read_text(encoding="utf-8").replace(
+            '"txn-2":', '"txn-2": "2026-11-03", "txn-2":'
+        )
+        self.baseline.write_text(snapshot, encoding="utf-8")
+        error = self.run_cli("compare", self.baseline, VANCOUVER, status=2)
+        self.assertIn("Duplicate key", error)
+
+    @skipUnless(pytz, "Install pytz")
+    def test_capture_resolves_zone_with_selected_engine(self):
+        report = self.run_cli("capture", "--engine", "pytz", "--zone", "america/vancouver", VANCOUVER)
+        self.assertEqual(report["environment"]["library"], "pytz")
+
     def test_csv_source_has_no_environment(self):
         dates = self.write(
             "dates.csv",

@@ -6,7 +6,7 @@ tzskew was called ClockDrift up to version 0.2.0. The name changed because `cloc
 
 ## Try it
 
-Requires Python 3.11+ and a reachable PostgreSQL instance. tzskew runs one read-only transaction and needs no tables or schema setup. It sets no startup options and prepares no statements, so it also works through PgBouncer in transaction mode. Pass the connection string through `TZSKEW_DSN`, ideally using your CI secret store. Connection and query errors show the database's message with the password removed. If the string cannot be parsed, only the error type is shown, because libpq may quote it. The blocks below use Bash.
+`check` and `probe` require Python 3.11+ and a reachable PostgreSQL instance. Each zone uses its own read-only transaction and needs no tables or schema setup. tzskew sets no startup options and prepares no statements, so it also works through PgBouncer in transaction mode. Pass the connection string through `TZSKEW_DSN`, ideally using your CI secret store. Connection and query errors show the database's message with the password removed. If the string cannot be parsed, only the error type is shown, because libpq may quote it. The blocks below use Bash.
 
 ```sh
 python -m pip install tzskew
@@ -31,6 +31,8 @@ Install tzskew into the application's own Python environment, so it checks the t
 
 `samples_on_other_date` counts the samples that land on a different local date. A span can have offsets that disagree while every sample keeps its date. That is still a rule difference, and the exit code is still **1**.
 
+A probe can miss a disagreement between samples. Each zone uses the same grid, limited to 500,000 instants. Use a geographic zone such as `Europe/Paris` when checking regional rules. PostgreSQL can interpret a short name such as `CET` as a fixed offset even when Python applies summer time.
+
 ## Several reporting zones
 
 Repeat `--zone` on `check` or `probe` to cover every zone you report in, in one run:
@@ -48,6 +50,8 @@ tzskew check --zone America/Vancouver examples/vancouver.csv
 ```
 
 Use a CSV with unique transaction IDs and ISO 8601 timestamps that include a UTC offset. The report includes those IDs and timestamps. Use representative synthetic data when publishing CI logs. Leap seconds (`23:59:60`) are rejected, because Python datetimes cannot represent them.
+
+Supply fractions on seconds, with values exactly representable in microseconds. Extra trailing zeros are accepted. Fixtures and reports are held in memory.
 
 The shorter `tzskew --zone ZONE events.csv` also runs `check`. A CSV file named `check`, `probe` or `baseline` needs the explicit form, such as `tzskew check --zone ZONE probe`.
 
@@ -82,7 +86,7 @@ Every report has an `environment` section, so a failure says which side to updat
 
 ## pytz and other timezone libraries
 
-pytz bundles its own copy of the IANA rules, separate from `zoneinfo`, and is a common source of skew in older Django and pandas code. If your reporting code uses it, install `tzskew[pytz]` and pass `--python-engine pytz` to `check` or `probe`, or `--engine pytz` to `baseline`. The environment then shows `"library": "pytz"` and pytz's own IANA release.
+pytz bundles its own copy of the IANA rules, separate from `zoneinfo`, and is a common source of skew in older Django and pandas code. If your reporting code uses it, install `tzskew[pytz]` and pass `--python-engine pytz` to `check` or `probe`, or `--engine pytz` to `baseline`. The environment shows `"library": "pytz"` and the bundled IANA release by default. With `PYTZ_TZDATADIR` set, it reports the selected directory and the release recorded there, if available.
 
 Other libraries, such as dateutil, are not built in. Export their dates and compare them with `--dates` (below).
 

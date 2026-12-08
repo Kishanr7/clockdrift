@@ -44,10 +44,21 @@ class CsvTests(TestCase):
             ("2026-11-02T07:30:00", "UTC offset"),
             ("yesterday", "requires an ISO 8601 timestamp"),
             ("0001-01-01T00:00:00+01:00", "outside the supported range"),
+            ("2026-01-01T00:30:00+00:60", "invalid UTC offset"),
+            ("20260101T003000-010060", "invalid UTC offset"),
+            ("2026-01-01T23:59:59.9999999Z", "microsecond precision"),
+            ("2026-01-01T12:30.5Z", "fractions to follow whole seconds"),
+            ("2026-01-01T12:30:00+00:00:00.0000001", "microsecond precision"),
         ]:
             with self.subTest(timestamp=timestamp):
                 with self.assertRaisesRegex(ValueError, f"CSV line 2 .*{message}"):
                     self.read_csv(f"id,timestamp\na,{timestamp}\n")
+
+    def test_exact_fractions_in_basic_and_week_timestamps(self):
+        for timestamp in ("20260101T010000.1250000+0100", "2026-W01-4T00:00:00.625+00:00:00.5"):
+            with self.subTest(timestamp=timestamp):
+                (_, instant), = self.read_csv(f"id,timestamp\na,{timestamp}\n")
+                self.assertEqual(instant.isoformat(), "2026-01-01T00:00:00.125000+00:00")
 
     def read_csv(self, text):
         with TemporaryDirectory() as directory:
@@ -61,6 +72,7 @@ class ErrorMessageTests(TestCase):
         for dsn, secrets in [
             ("host=db user=app password=kw-secret", ["kw-secret"]),
             ("postgresql://app:p%40ss-secret@db/app", ["p%40ss-secret", "p@ss-secret"]),
+            ("host=db password='two  words'", ["two  words"]),
         ]:
             with self.subTest(dsn=dsn):
                 error = psycopg.OperationalError(
@@ -72,6 +84,7 @@ class ErrorMessageTests(TestCase):
                 self.assertNotIn("\n", message)
                 for secret in secrets:
                     self.assertNotIn(secret, message)
+                    self.assertNotIn(" ".join(secret.split()), message)
 
 
 class CliTests(TestCase):
@@ -176,6 +189,14 @@ class PostgresTests(TestCase):
         self.assertEqual(report["checked"], 3)
         self.assertEqual(report["moved_transactions"], [])
         self.assertEqual(report["changed_daily_counts"], [])
+
+    def test_sql_ascii_client_returns_json_text(self):
+        dsn = psycopg.conninfo.make_conninfo(self.dsn, client_encoding="SQL_ASCII")
+        result = run_cli("UTC", dsn)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["moved_transactions"], [])
+        self.assertIsInstance(report["environment"]["postgres"]["server_version"], str)
 
     def test_movement_at_end_of_second_batch(self):
         rows = read_transactions(EXAMPLE)

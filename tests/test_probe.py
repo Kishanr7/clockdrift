@@ -133,6 +133,19 @@ class PytzTests(TestCase):
         with self.assertRaises(ZoneInfoNotFoundError):
             python_zone("Mars/Base", "pytz")
 
+    def test_pytz_override_reports_directory_release(self):
+        with TemporaryDirectory() as directory:
+            key = "Europe/Lisbon"
+            path = Path(directory, key)
+            path.parent.mkdir()
+            with pytz.open_resource(key) as source:
+                path.write_bytes(source.read())
+            Path(directory, "+VERSION").write_text("2099z\n", encoding="utf-8")
+            with mock.patch.dict(os.environ, PYTZ_TZDATADIR=directory):
+                _, info = python_zone(key, "pytz")
+            self.assertEqual(info["tz_source"], directory)
+            self.assertEqual(info["iana_version"], "2099z")
+
     def test_converts_with_the_zone_rules(self):
         # Plain datetime + pytz tzinfo would pick LMT; astimezone must not.
         zone, _ = python_zone("America/Vancouver", "pytz")
