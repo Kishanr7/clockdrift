@@ -228,6 +228,8 @@ def postgres_samples(query, instants, zone, dsn):
                 rows = connection.execute(query, (zone, batch))
             except psycopg.Error as exc:
                 message = exc.diag.message_primary or str(exc)
+                # 22023 covers other parameter errors too. A localized message
+                # that does not match falls through to the fatal path (CLI exit 2).
                 if exc.sqlstate == "22023" and message == f'time zone "{zone}" not recognized':
                     raise PostgresZoneNotRecognized(zone, info) from None
                 raise
@@ -440,6 +442,8 @@ def combine_reports(reports, *, inventory=False):
 
 def check_command(options):
     # Check every input before asking for a connection.
+    if "all" in options.zone:
+        raise ValueError("--zone all is only supported by probe")
     zones = requested_zones(options)
     transactions = read_transactions(options.csv)
     dsn = database_dsn()
@@ -475,7 +479,7 @@ def probe_command(options):
     reports = []
     with postgres_connection(dsn) as connection:
         if inventory:
-            with postgres_transaction(connection) as postgres_info:
+            with postgres_transaction(connection):
                 rows = connection.execute("SELECT name FROM pg_catalog.pg_timezone_names")
                 postgres_names = {name for (name,) in rows}
             zones = sorted((python_names | postgres_names) - {"localtime", "posixrules"})
@@ -483,12 +487,8 @@ def probe_command(options):
             if inventory and key not in python_names:
                 reports.append({"zone": key, "python_recognizes_zone": False})
                 continue
-            if inventory and key not in postgres_names:
-                _, python_info = python_zone(key, options.python_engine)
-                report = {**unrecognized_report(key, python_info, postgres_info), "disagreements": []}
-            else:
-                instants = iter_probe_instants(start, step, count)
-                report = probe_zone(key, options.python_engine, instants, step, connection)
+            instants = iter_probe_instants(start, step, count)
+            report = probe_zone(key, options.python_engine, instants, step, connection)
             report.update(start=start.isoformat(), end=end.isoformat(), **spacing,
                           checked=count if report["postgres_recognizes_zone"] else 0,
                           disagreements=report.pop("disagreements"))

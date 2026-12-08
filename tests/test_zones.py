@@ -149,13 +149,16 @@ class ZoneErrorTests(TestCase):
             return mock.Mock(fetchone=lambda: ("stand-in",))
         if query == "SELECT name FROM pg_catalog.pg_timezone_names":
             return [(name,) for name in ("UTC", "Server/Only", "localtime")]
+        if "pg_catalog.pg_timezone_abbrevs" in query and params == ("CET",):
+            return mock.Mock(fetchone=lambda: ("CET",))
         if query == tzskew.UTC_OFFSETS or query == tzskew.REPORTING_DATES:
             zone, batch = params
             self.queried.append(zone)
             if zone == "US/Eastern":
                 raise self.failure
-            return [(0 if query == tzskew.UTC_OFFSETS else instant.date().isoformat(),)
-                    for instant in batch]
+            if query == tzskew.UTC_OFFSETS:
+                return [(3600 if zone == "CET" else 0,) for _ in batch]
+            return [(instant.date().isoformat(),) for instant in batch]
         return mock.Mock(fetchone=lambda: None)
 
     def run_report(self, *args):
@@ -200,8 +203,15 @@ class ZoneErrorTests(TestCase):
         self.assertEqual(raised.exception.code, 2)
         self.connect.assert_not_called()
 
-    def test_inventory_probes_only_shared_names_for_each_engine(self):
-        names = {"UTC", "US/Eastern", "posixrules"}
+    def test_check_all_requires_probe_before_connecting(self):
+        with contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit) as raised:
+            tzskew.main(["check", "--zone", "all", str(EXAMPLE)])
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("--zone all is only supported by probe", err.getvalue())
+        self.connect.assert_not_called()
+
+    def test_inventory_queries_every_python_name_for_each_engine(self):
+        names = {"CET", "UTC", "US/Eastern", "posixrules"}
         fake_pytz = mock.Mock(all_timezones=list(names), OLSON_VERSION="stand-in")
         with (mock.patch.object(tzskew.zoneinfo, "available_timezones", return_value=names),
               mock.patch.object(tzskew, "pytz_module", return_value=fake_pytz)):
@@ -210,12 +220,16 @@ class ZoneErrorTests(TestCase):
                 self.queried.clear()
                 status, result = self.run_report("probe", "--zone", "all", "--python-engine", engine, *RANGE)
                 self.assertEqual(status, 1)
-                self.assertEqual(self.queried, ["UTC"])
-                self.assertEqual(result["zones"], ["Server/Only", "US/Eastern", "UTC"])
-                self.assertEqual(result["reports"][0], {"zone": "Server/Only", "python_recognizes_zone": False})
+                self.assertEqual(self.queried, ["CET", "US/Eastern", "UTC"])
+                self.assertEqual(result["zones"], ["CET", "Server/Only", "US/Eastern", "UTC"])
+                cet, server_only, rejected, _ = result["reports"]
+                self.assertTrue(cet["postgres_recognizes_zone"])
+                self.assertEqual(cet["environment"]["postgres"]["timezone_abbreviation"], "CET")
+                self.assertFalse(rejected["postgres_recognizes_zone"])
+                self.assertEqual(server_only, {"zone": "Server/Only", "python_recognizes_zone": False})
                 self.assertEqual(result["summary"], {
-                    "zones": 3, "agree": 1, "disagree": 2, "postgres_unrecognized": ["US/Eastern"],
-                    "python_unrecognized": ["Server/Only"], "disagreeing": [],
+                    "zones": 4, "agree": 1, "disagree": 3, "postgres_unrecognized": ["US/Eastern"],
+                    "python_unrecognized": ["Server/Only"], "disagreeing": ["CET"],
                 })
 
 
@@ -268,12 +282,28 @@ class PostgresZonesTests(TestCase):
                          (0, [], []))
 
     def test_all_hourly_over_two_years(self):
-        result, report = self.run_cli("probe", "--zone", "all", "--start", "2026-12-08",
-                                      "--step-minutes", "60", timeout=360)
+        grid = ["--start", "2026-12-08", "--step-minutes", "60"]
+        result, report = self.run_cli("probe", "--zone", "all", *grid, timeout=360)
         self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertEqual(report["summary"]["disagreeing"], [
+        summary = report["summary"]
+        self.assertGreaterEqual(set(summary["disagreeing"]), {
             "Africa/Casablanca", "Africa/El_Aaiun", "America/Edmonton", "America/Havana",
             "America/Inuvik", "America/Rainy_River", "America/Vancouver", "America/Winnipeg",
             "America/Yellowknife", "Europe/Chisinau", "Europe/Tiraspol",
+            "CET",
+        })
+        self.assertNotIn("EST5EDT", summary["postgres_unrecognized"])
+        self.assertNotIn("EST5EDT", summary["disagreeing"])
+        self.assertIn("US/Eastern", summary["postgres_unrecognized"])
+        by_zone = {r["zone"]: r for r in report["reports"]}
+        for key, status in [("EST5EDT", 0), ("CET", 1)]:
+            explicit, single = self.run_cli("probe", "--zone", key, *grid)
+            self.assertEqual(explicit.returncode, status, explicit.stderr)
+            self.assertTrue(by_zone[key]["postgres_recognizes_zone"])
+            self.assertEqual(by_zone[key], single)
+        cet = by_zone["CET"]
+        self.assertEqual(cet["environment"]["postgres"]["timezone_abbreviation"], "CET")
+        self.assertIn(("2027-03-28", "+02:00", "+01:00"), [
+            (span["first_utc"][:10], span["python_offset"], span["postgres_offset"])
+            for span in cet["disagreements"]
         ])
-        self.assertIn("US/Eastern", report["summary"]["postgres_unrecognized"])

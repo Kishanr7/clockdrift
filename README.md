@@ -59,7 +59,7 @@ To inventory all names, run:
 tzskew probe --zone all --start 2026-12-08 --step-minutes 60
 ```
 
-Use `all` by itself on `probe`. It sorts the union of names from the selected Python engine and PostgreSQL's `pg_timezone_names`, excluding `localtime` and `posixrules`. Only shared names are sampled. Python-only names get `postgres_recognizes_zone: false`; PostgreSQL-only names get `{"zone": "...", "python_recognizes_zone": false}`. Inventory membership follows catalog names, so a short name absent from the catalog can still work as an abbreviation when probed explicitly. An hourly step is recommended for this broad scan. The default remains 15 minutes.
+Use `all` by itself on `probe`. It sorts the union of names from the selected Python engine and PostgreSQL's `pg_timezone_names`, excluding `localtime` and `posixrules`. The inventory tries every remaining Python name in PostgreSQL. Names the server accepts only as abbreviations are probed and carry `environment.postgres.timezone_abbreviation`. Rejected names get `postgres_recognizes_zone: false`. PostgreSQL catalog names unknown to Python get `{"zone": "...", "python_recognizes_zone": false}`. An hourly step is recommended for this broad scan. The default remains 15 minutes.
 
 ## Check your own transactions
 
