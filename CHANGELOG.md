@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.8.0
+
+- `check`, `check_events` and `probe` report whether PostgreSQL recognizes each zone. An unsupported zone sets the CLI exit code to 1 and subsequent zones still run. PostgreSQL baselines require actual dates and explain unsupported zones with exit 2.
+- `probe --zone all` tries every name from the selected Python engine in PostgreSQL, including names the server accepts as abbreviations, and reports additional PostgreSQL catalog names. Multi-zone reports summarize missing names and disagreements. Each zone uses its own read-only transaction on a shared connection.
+
 ## 0.7.0
 
 - Compare business dates produced by heterogeneous systems with `compare_dates` in Python or `compare_spark_dates` on two PySpark DataFrames. Both identify moved dates, missing rows, duplicates, invalid IDs and null dates without CSV.

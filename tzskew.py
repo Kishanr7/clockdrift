@@ -10,7 +10,7 @@ import sys
 import zoneinfo
 from collections import Counter
 from collections.abc import Iterable
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from datetime import UTC, date, datetime, time, timedelta
 from importlib import metadata
 from itertools import islice
@@ -162,6 +162,14 @@ def python_environment(key):
 PYTHON_LIBRARIES = ("zoneinfo", "pytz")
 
 
+def pytz_module():
+    try:
+        import pytz
+    except ImportError:
+        raise ValueError("The pytz engine needs pytz: pip install 'tzskew[pytz]'") from None
+    return pytz
+
+
 def python_zone(key, library="zoneinfo"):
     """Return the tzinfo for ``key`` from ``library`` and describe its data."""
     if library != "pytz":
@@ -171,10 +179,7 @@ def python_zone(key, library="zoneinfo"):
             # Carry the bare key so the error message can name it.
             raise ZoneInfoNotFoundError(key) from None
         return zone, python_environment(key)
-    try:
-        import pytz
-    except ImportError:
-        raise ValueError("The pytz engine needs pytz: pip install 'tzskew[pytz]'") from None
+    pytz = pytz_module()
     try:
         zone = pytz.timezone(key)
     except pytz.UnknownTimeZoneError:
@@ -192,25 +197,49 @@ def local_date(instant, zone):
     return instant.astimezone(zone).date().isoformat()
 
 
-@contextmanager
-def postgres_samples(query, instants, zone, dsn):
-    """Yield ordered (instant, value) pairs while the transaction is open."""
-    def samples(connection):
-        remaining = iter(instants)
-        while batch := list(islice(remaining, BATCH_SIZE)):
-            rows = connection.execute(query, (zone, batch))
-            for instant, (value,) in zip(batch, rows, strict=True):
-                yield instant, value
+class PostgresZoneNotRecognized(ValueError):
+    def __init__(self, zone, info):
+        super().__init__(f"PostgreSQL does not recognize time zone {zone!r}")
+        self.info = info
 
-    # Connection poolers such as PgBouncer reject startup options and, in
-    # transaction mode, lose session settings and prepared statements. So use
-    # one read-only transaction with transaction-local settings, unprepared.
-    with psycopg.connect(dsn, connect_timeout=5, prepare_threshold=None) as connection:
-        connection.read_only = True
+
+def postgres_connection(dsn):
+    return psycopg.connect(dsn, autocommit=True, connect_timeout=5, prepare_threshold=None)
+
+
+@contextmanager
+def postgres_transaction(connection):
+    """Apply settings to this transaction, including after a PgBouncer backend change."""
+    with connection.transaction():
+        connection.execute("SET TRANSACTION READ ONLY")
         connection.execute("SET LOCAL statement_timeout = '15s'")
         connection.execute("SET LOCAL client_encoding = 'UTF8'")
         (version,) = connection.execute("SHOW server_version").fetchone()
-        info = {"engine": "postgres", "server_version": version}
+        yield {"engine": "postgres", "server_version": version}
+
+
+@contextmanager
+def postgres_samples(query, instants, zone, dsn):
+    """Yield ordered (instant, value) pairs while the transaction is open."""
+    def samples(connection, info):
+        remaining = iter(instants)
+        while batch := list(islice(remaining, BATCH_SIZE)):
+            try:
+                rows = connection.execute(query, (zone, batch))
+            except psycopg.Error as exc:
+                message = exc.diag.message_primary or str(exc)
+                # 22023 covers other parameter errors too. A localized message
+                # that does not match falls through to the fatal path (CLI exit 2).
+                if exc.sqlstate == "22023" and message == f'time zone "{zone}" not recognized':
+                    raise PostgresZoneNotRecognized(zone, info) from None
+                raise
+            for instant, (value,) in zip(batch, rows, strict=True):
+                yield instant, value
+
+    # CLI loops lend us their connection. Single-zone API and baseline callers
+    # pass a DSN and own a connection for just this transaction.
+    session = postgres_connection(dsn) if isinstance(dsn, str) else nullcontext(dsn)
+    with session as connection, postgres_transaction(connection) as info:
         if "/" not in zone:
             row = connection.execute(
                 "SELECT abbrev FROM pg_catalog.pg_timezone_abbrevs WHERE abbrev = %s",
@@ -218,7 +247,7 @@ def postgres_samples(query, instants, zone, dsn):
             ).fetchone()
             if row:
                 info["timezone_abbreviation"] = row[0]
-        yield samples(connection), info
+        yield samples(connection, info), info
 
 
 def postgres_values(query, instants, zone, dsn):
@@ -234,7 +263,21 @@ def postgres_reporting_dates(transactions, zone, dsn):
 
 def compare(transactions, key, dsn, library="zoneinfo"):
     zone, python_info = python_zone(key, library)
+    try:
+        return _compare_recognized(transactions, key, dsn, zone, python_info)
+    except PostgresZoneNotRecognized as exc:
+        return {
+            **unrecognized_report(key, python_info, exc.info),
+            "moved_transactions": [], "changed_daily_counts": [],
+        }
 
+
+def unrecognized_report(key, python_info, postgres_info):
+    return {"zone": key, "environment": {"python": python_info, "postgres": postgres_info},
+            "postgres_recognizes_zone": False, "checked": 0}
+
+
+def _compare_recognized(transactions, key, dsn, zone, python_info):
     python_counts = Counter()
     postgres_counts = Counter()
     moved = []
@@ -265,6 +308,7 @@ def compare(transactions, key, dsn, library="zoneinfo"):
     return {
         "zone": key,
         "environment": {"python": python_info, "postgres": postgres_info},
+        "postgres_recognizes_zone": True,
         "checked": len(transactions),
         "moved_transactions": moved,
         "changed_daily_counts": changed_days,
@@ -373,32 +417,51 @@ def requested_zones(options):
     return zones
 
 
-def combine_reports(results):
-    """Keep the single-zone report shape; wrap several zones in a list."""
-    if len(results) == 1:
-        return results[0]
-    reports = [report for report, _ in results]
-    return (
-        {"zones": [report["zone"] for report in reports], "reports": reports},
-        max(status for _, status in results),
-    )
+def combine_reports(reports, *, inventory=False):
+    zones = [report["zone"] for report in reports]
+    postgres_unrecognized = []
+    python_unrecognized = []
+    disagreeing = []
+    for report in reports:
+        key = report["zone"]
+        if report.get("postgres_recognizes_zone") is False:
+            postgres_unrecognized.append(key)
+        elif report.get("python_recognizes_zone") is False:
+            python_unrecognized.append(key)
+        elif report.get("disagreements") or report.get("moved_transactions"):
+            disagreeing.append(key)
+    disagree = len(postgres_unrecognized) + len(python_unrecognized) + len(disagreeing)
+    status = int(disagree > 0)
+    if len(reports) == 1 and not inventory:
+        return reports[0], status
+    summary = {"zones": len(zones), "agree": len(zones) - disagree, "disagree": disagree,
+               "postgres_unrecognized": postgres_unrecognized, "python_unrecognized": python_unrecognized,
+               "disagreeing": disagreeing}
+    return {"zones": zones, "reports": reports, "summary": summary}, status
 
 
 def check_command(options):
     # Check every input before asking for a connection.
+    if "all" in options.zone:
+        raise ValueError("--zone all is only supported by probe")
     zones = requested_zones(options)
     transactions = read_transactions(options.csv)
     dsn = database_dsn()
-    results = []
-    for key in zones:
-        report = compare(transactions, key, dsn, options.python_engine)
-        results.append((report, int(bool(report["moved_transactions"]))))
-    return combine_reports(results)
+    with postgres_connection(dsn) as connection:
+        reports = [compare(transactions, key, connection, options.python_engine) for key in zones]
+    return combine_reports(reports)
 
 
 def probe_command(options):
     # Check every input before asking for a connection.
-    zones = requested_zones(options)
+    inventory = "all" in options.zone
+    if inventory:
+        if options.zone != ["all"]:
+            raise ValueError("--zone all must be used on its own")
+        python_names = (set(pytz_module().all_timezones) if options.python_engine == "pytz"
+                        else zoneinfo.available_timezones())
+    else:
+        zones = requested_zones(options)
     start = options.start or datetime.now(UTC).date()
     end = options.end or start + timedelta(days=731)
     if options.step_seconds is None:
@@ -413,29 +476,40 @@ def probe_command(options):
         step = timedelta(seconds=options.step_seconds)
     count = probe_count(start, end, step, options.max_samples)
     dsn = database_dsn()
-    results = []
-    for key in zones:
-        instants = iter_probe_instants(start, step, count)
-        report = probe_zone(key, options.python_engine, instants, step, dsn)
-        report.update(
-            start=start.isoformat(), end=end.isoformat(),
-            **spacing, checked=count,
-            disagreements=report.pop("disagreements"),
-        )
-        results.append((report, int(bool(report["disagreements"]))))
-    return combine_reports(results)
+    reports = []
+    with postgres_connection(dsn) as connection:
+        if inventory:
+            with postgres_transaction(connection):
+                rows = connection.execute("SELECT name FROM pg_catalog.pg_timezone_names")
+                postgres_names = {name for (name,) in rows}
+            zones = sorted((python_names | postgres_names) - {"localtime", "posixrules"})
+        for key in zones:
+            if inventory and key not in python_names:
+                reports.append({"zone": key, "python_recognizes_zone": False})
+                continue
+            instants = iter_probe_instants(start, step, count)
+            report = probe_zone(key, options.python_engine, instants, step, connection)
+            report.update(start=start.isoformat(), end=end.isoformat(), **spacing,
+                          checked=count if report["postgres_recognizes_zone"] else 0,
+                          disagreements=report.pop("disagreements"))
+            reports.append(report)
+    return combine_reports(reports, inventory=inventory)
 
 
 def probe_zone(key, library, instants, step, dsn):
     zone, python_info = python_zone(key, library)
-    with postgres_samples(UTC_OFFSETS, instants, key, dsn) as (samples, postgres_info):
-        spans = summarize_spans((
-            (instant, int(instant.astimezone(zone).utcoffset().total_seconds()), postgres)
-            for instant, postgres in samples
-        ), step)
+    try:
+        with postgres_samples(UTC_OFFSETS, instants, key, dsn) as (samples, postgres_info):
+            spans = summarize_spans((
+                (instant, int(instant.astimezone(zone).utcoffset().total_seconds()), postgres)
+                for instant, postgres in samples
+            ), step)
+    except PostgresZoneNotRecognized as exc:
+        return {**unrecognized_report(key, python_info, exc.info), "disagreements": []}
     return {
         "zone": key,
         "environment": {"python": python_info, "postgres": postgres_info},
+        "postgres_recognizes_zone": True,
         "disagreements": spans,
     }
 
@@ -669,7 +743,7 @@ def build_parser():
     )
     probe.add_argument(
         "--zone", required=True, action="append",
-        help="IANA reporting timezone; repeat to probe several zones",
+        help="IANA reporting timezone; repeat for several zones, or use 'all' for the full inventory",
     )
     probe.add_argument(
         "--start", type=date.fromisoformat, help="First UTC day (default: today)"
