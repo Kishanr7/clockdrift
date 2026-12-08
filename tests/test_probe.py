@@ -154,6 +154,18 @@ class PytzTests(TestCase):
 
 
 class ProbeCliTests(TestCase):
+    def test_sample_limits_apply_before_connecting(self):
+        args = ["--zone", "UTC", "--start", "2026-01-01", "--end", "2026-01-07", "--step-seconds", "1"]
+        for extra, message in [
+            ([], "518400 instants (limit 500000)"),
+            (["--max-samples", "0"], "must be positive"),
+            (["--max-samples", "518400"], "TZSKEW_DSN"),
+        ]:
+            with self.subTest(extra=extra):
+                result = run_probe(*args, *extra)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn(message, result.stderr)
+
     def test_missing_connection_exits_two(self):
         result = run_probe("--zone", "UTC", "--start", "2026-01-01", "--end", "2026-01-02")
         self.assertEqual(result.returncode, 2)

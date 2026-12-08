@@ -25,21 +25,23 @@ RANGE = ["--start", "2026-07-01", "--end", "2026-07-02"]
 
 
 def fake_postgres(shifted):
-    def postgres_values(query, instants, zone, dsn):
+    @contextlib.contextmanager
+    def postgres_samples(query, instants, zone, dsn):
+        instants = list(instants)
         shift = timedelta(hours=1) if zone in shifted else timedelta()
         local = [instant.astimezone(ZoneInfo(zone)) + shift for instant in instants]
         if query == tzskew.UTC_OFFSETS:
             values = [int((moment.utcoffset() + shift).total_seconds()) for moment in local]
         else:
             values = [moment.date().isoformat() for moment in local]
-        return values, {"engine": "postgres", "server_version": "stand-in"}
-    return postgres_values
+        yield zip(instants, values, strict=True), {"engine": "postgres", "server_version": "stand-in"}
+    return postgres_samples
 
 
 def run_main(*args, shifted=()):
     stdout = io.StringIO()
     with (
-        mock.patch.object(tzskew, "postgres_values", fake_postgres(shifted)),
+        mock.patch.object(tzskew, "postgres_samples", fake_postgres(shifted)),
         mock.patch.dict(os.environ, {"TZSKEW_DSN": "host=stand-in"}),
         contextlib.redirect_stdout(stdout),
     ):
@@ -86,6 +88,15 @@ class ProbeZonesTests(TestCase):
         self.assertEqual(status, 0)
         self.assertEqual(report["zone"], "UTC")
 
+    def test_seconds_grid_restarts_for_each_zone(self):
+        status, report = run_main("probe", "--zone", "UTC", "--zone", "Asia/Kolkata",
+                                  *RANGE, "--step-seconds", "61", "--max-samples", "1417")
+        self.assertEqual(status, 0)
+        for result in report["reports"]:
+            self.assertEqual(result["checked"], 1417)
+            self.assertEqual(result["step_seconds"], 61)
+            self.assertNotIn("step_minutes", result)
+
 
 class CheckZonesTests(TestCase):
     def test_several_zones_report_each(self):
@@ -104,7 +115,7 @@ class CheckZonesTests(TestCase):
         stand_in = mock.Mock(side_effect=AssertionError("queried PostgreSQL"))
         stderr = io.StringIO()
         with (
-            mock.patch.object(tzskew, "postgres_values", stand_in),
+            mock.patch.object(tzskew, "postgres_samples", stand_in),
             mock.patch.dict(os.environ, {"TZSKEW_DSN": "host=stand-in"}),
             contextlib.redirect_stderr(stderr),
             self.assertRaises(SystemExit) as raised,

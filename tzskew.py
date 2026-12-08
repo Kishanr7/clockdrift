@@ -9,8 +9,10 @@ import re
 import sys
 import zoneinfo
 from collections import Counter
+from contextlib import contextmanager
 from datetime import UTC, date, datetime, time, timedelta
 from importlib import metadata
+from itertools import islice
 from pathlib import Path
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -186,9 +188,16 @@ def local_date(instant, zone):
     return instant.astimezone(zone).date().isoformat()
 
 
-def postgres_values(query, instants, zone, dsn):
-    """Run ``query`` over the instants in batches and describe the server."""
-    values = []
+@contextmanager
+def postgres_samples(query, instants, zone, dsn):
+    """Yield ordered (instant, value) pairs while the transaction is open."""
+    def samples(connection):
+        remaining = iter(instants)
+        while batch := list(islice(remaining, BATCH_SIZE)):
+            rows = connection.execute(query, (zone, batch))
+            for instant, (value,) in zip(batch, rows, strict=True):
+                yield instant, value
+
     # Connection poolers such as PgBouncer reject startup options and, in
     # transaction mode, lose session settings and prepared statements. So use
     # one read-only transaction with transaction-local settings, unprepared.
@@ -196,13 +205,13 @@ def postgres_values(query, instants, zone, dsn):
         connection.read_only = True
         connection.execute("SET LOCAL statement_timeout = '15s'")
         connection.execute("SET LOCAL client_encoding = 'UTF8'")
-        for start in range(0, len(instants), BATCH_SIZE):
-            rows = connection.execute(query, (zone, instants[start : start + BATCH_SIZE]))
-            values.extend(value for (value,) in rows)
         (version,) = connection.execute("SHOW server_version").fetchone()
-    # PostgreSQL has no SQL function for its IANA release. The server version
-    # shows the build, and distro builds often use the system tzdata package.
-    return values, {"engine": "postgres", "server_version": version}
+        yield samples(connection), {"engine": "postgres", "server_version": version}
+
+
+def postgres_values(query, instants, zone, dsn):
+    with postgres_samples(query, instants, zone, dsn) as (samples, info):
+        return [value for _, value in samples], info
 
 
 def postgres_reporting_dates(transactions, zone, dsn):
@@ -258,27 +267,39 @@ def format_offset(seconds):
     return f"{sign}{hours:02}:{minutes:02}" + (f":{seconds:02}" if seconds else "")
 
 
-def probe_instants(start, end, step):
-    first = datetime.combine(start, time(), UTC)
-    stop = datetime.combine(end, time(), UTC)
-    if stop <= first:
+def probe_count(start, end, step, max_samples):
+    if end <= start:
         raise ValueError("--end must be after --start")
-    count = -(-(stop - first) // step)
-    if count > MAX_PROBE_INSTANTS:
+    if step <= timedelta(0) or max_samples < 1:
+        raise ValueError("Probe step and --max-samples must be positive")
+    count = -(-(end - start) // step)
+    if count > max_samples:
         raise ValueError(
-            f"Probe would check {count} instants (limit {MAX_PROBE_INSTANTS}). "
-            "Shorten the range or raise --step-minutes."
+            f"Probe would check {count} instants (limit {max_samples}). "
+            "Shorten the range, increase the step, or raise --max-samples."
         )
-    return [first + index * step for index in range(count)]
+    return count
+
+
+def iter_probe_instants(start, step, count):
+    first = datetime.combine(start, time(), UTC)
+    return (first + index * step for index in range(count))
+
+
+def probe_instants(start, end, step):
+    count = probe_count(start, end, step, MAX_PROBE_INSTANTS)
+    return list(iter_probe_instants(start, step, count))
 
 
 def disagreement_spans(instants, python_offsets, postgres_offsets, step):
+    return summarize_spans(zip(instants, python_offsets, postgres_offsets, strict=True), step)
+
+
+def summarize_spans(samples, step):
     """Merge consecutive samples that disagree in the same way into spans."""
     spans = []
     previous = None
-    for instant, python, postgres in zip(
-        instants, python_offsets, postgres_offsets, strict=True
-    ):
+    for instant, python, postgres in samples:
         if python == postgres:
             previous = None
             continue
@@ -342,15 +363,25 @@ def probe_command(options):
     zones = requested_zones(options)
     start = options.start or datetime.now(UTC).date()
     end = options.end or start + timedelta(days=731)
-    step = timedelta(minutes=options.step_minutes)
-    instants = probe_instants(start, end, step)
+    if options.step_seconds is None:
+        if not 1 <= options.step_minutes <= 1440:
+            raise ValueError("--step-minutes must be between 1 and 1440")
+        spacing = {"step_minutes": options.step_minutes}
+        step = timedelta(minutes=options.step_minutes)
+    else:
+        if not 1 <= options.step_seconds <= 86400:
+            raise ValueError("--step-seconds must be between 1 and 86400")
+        spacing = {"step_seconds": options.step_seconds}
+        step = timedelta(seconds=options.step_seconds)
+    count = probe_count(start, end, step, options.max_samples)
     dsn = database_dsn()
     results = []
     for key in zones:
+        instants = iter_probe_instants(start, step, count)
         report = probe_zone(key, options.python_engine, instants, step, dsn)
         report.update(
             start=start.isoformat(), end=end.isoformat(),
-            step_minutes=options.step_minutes, checked=len(instants),
+            **spacing, checked=count,
             disagreements=report.pop("disagreements"),
         )
         results.append((report, int(bool(report["disagreements"]))))
@@ -359,14 +390,15 @@ def probe_command(options):
 
 def probe_zone(key, library, instants, step, dsn):
     zone, python_info = python_zone(key, library)
-    python_offsets = [
-        int(instant.astimezone(zone).utcoffset().total_seconds()) for instant in instants
-    ]
-    postgres_offsets, postgres_info = postgres_values(UTC_OFFSETS, instants, key, dsn)
+    with postgres_samples(UTC_OFFSETS, instants, key, dsn) as (samples, postgres_info):
+        spans = summarize_spans((
+            (instant, int(instant.astimezone(zone).utcoffset().total_seconds()), postgres)
+            for instant, postgres in samples
+        ), step)
     return {
         "zone": key,
         "environment": {"python": python_info, "postgres": postgres_info},
-        "disagreements": disagreement_spans(instants, python_offsets, postgres_offsets, step),
+        "disagreements": spans,
     }
 
 
@@ -610,9 +642,18 @@ def build_parser():
         "--end", type=date.fromisoformat,
         help="UTC day after the last sample (default: start + 731 days)",
     )
-    probe.add_argument(
-        "--step-minutes", type=int, default=15, choices=range(1, 1441),
+    spacing = probe.add_mutually_exclusive_group()
+    spacing.add_argument(
+        "--step-minutes", type=int, default=15,
         metavar="1-1440", help="Grid spacing (default: 15)",
+    )
+    spacing.add_argument(
+        "--step-seconds", type=int, metavar="1-86400",
+        help="Grid spacing in seconds for a finer probe",
+    )
+    probe.add_argument(
+        "--max-samples", type=int, default=MAX_PROBE_INSTANTS,
+        help=f"Maximum samples per zone (default: {MAX_PROBE_INSTANTS})",
     )
     probe.add_argument(
         "--python-engine", choices=PYTHON_LIBRARIES, default="zoneinfo", help=python_engine_help
