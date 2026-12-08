@@ -118,6 +118,15 @@ class BaselineTests(TestCase):
         self.assertEqual(report["before_environment"], baseline["environment"])
         self.assertEqual(report["after_environment"], baseline["environment"])
 
+    @skipUnless(os.environ.get("TZSKEW_DSN"), "Set TZSKEW_DSN for PostgreSQL")
+    def test_postgres_baseline_requires_recognized_zone(self):
+        args = ("capture", "--zone", "US/Eastern", VANCOUVER)
+        before = self.run_cli(*args)
+        self.baseline.write_text(json.dumps(before), encoding="utf-8")
+        for command in (args, ("compare", self.baseline, VANCOUVER)):
+            message = self.run_cli(*command, "--engine", "postgres", status=2)
+            self.assertIn("PostgreSQL does not recognize time zone 'US/Eastern'", message)
+
     def test_rejects_duplicate_dates_in_baseline(self):
         self.capture(VANCOUVER)
         snapshot = self.baseline.read_text(encoding="utf-8").replace(

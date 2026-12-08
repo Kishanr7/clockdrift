@@ -49,7 +49,17 @@ Repeat `--zone` on `check` or `probe` to cover every zone you report in, in one 
 tzskew probe --zone America/Vancouver --zone Europe/London --zone Asia/Kolkata
 ```
 
-With one zone the report is unchanged. With several, the output is `{"zones": [...], "reports": [...]}`, holding one report per zone in the order given. The exit code is **1** if any zone disagrees. Every zone is checked before PostgreSQL is queried, so a typo fails at once with exit **2**. `baseline` takes one zone, because a baseline file records one zone.
+One zone returns one report. Each `check` or `probe` report for a Python-recognized zone includes `postgres_recognizes_zone`. If PostgreSQL rejects the name, the flag is false, `checked` is zero, and the result lists are empty. The other zones still run. An explicitly requested name unknown to Python exits **2** before connecting. A PostgreSQL baseline needs reporting dates, so an unsupported name exits **2** for capture or compare.
+
+Multi-zone output contains `zones`, `reports` and `summary`. Explicit names keep their input order. The summary counts total zones, zones that agree and zones that disagree. The disagreement count includes all names in `postgres_unrecognized`, `python_unrecognized` and `disagreeing`. The last list contains recognized zones with differing offsets (probe) or moved transactions (check).
+
+To inventory all names, run:
+
+```sh
+tzskew probe --zone all --start 2026-12-08 --step-minutes 60
+```
+
+Use `all` by itself on `probe`. It sorts the union of names from the selected Python engine and PostgreSQL's `pg_timezone_names`, excluding `localtime` and `posixrules`. Only shared names are sampled. Python-only names get `postgres_recognizes_zone: false`; PostgreSQL-only names get `{"zone": "...", "python_recognizes_zone": false}`. Inventory membership follows catalog names, so a short name absent from the catalog can still work as an abbreviation when probed explicitly. An hourly step is recommended for this broad scan. The default remains 15 minutes.
 
 ## Check your own transactions
 
@@ -112,8 +122,8 @@ assert issues[0]["reason"] == "date_changed"
 # Compare Python's timezone conversion with PostgreSQL on the same timestamps.
 events = [("txn-2", datetime(2026, 11, 2, 7, 30, tzinfo=UTC))]
 report = check_events(events, zone="America/Vancouver")  # reads TZSKEW_DSN
-if report["moved_transactions"]:
-    raise RuntimeError("Python and PostgreSQL assigned different reporting dates")
+if not report["postgres_recognizes_zone"] or report["moved_transactions"]:
+    raise RuntimeError("Reporting zone or transaction dates differ between Python and PostgreSQL")
 ```
 
 `compare_dates(reference, candidate)` accepts iterables of `(id, date)` pairs and returns an in-memory list with the same issue fields as the Spark API. Use one integer or string ID type across both inputs and `datetime.date` values or `None`. Issue order is unspecified. Neither business-date API needs a database connection of its own.
@@ -159,7 +169,7 @@ Other libraries, such as dateutil, are not built in. Export their dates and comp
 
 ## Use in CI
 
-Standard output is JSON. Exit code **0** means every date agrees, **1** means at least one transaction moved (or, for `probe`, at least one offset differs), and **2** means the check could not run. A swap can move two transactions while leaving daily counts unchanged. The transaction list and exit code will still show the disagreement.
+Standard output is JSON. For `check` and `probe`, **0** means all requested zones and samples agree. Exit **1** means a zone is missing on one side, a transaction moved reporting day, or a probe found an offset mismatch. Exit **2** means invalid input or another error prevented the run. A swap can move two transactions while leaving daily counts unchanged. The transaction list and exit code will still show the disagreement.
 
 tzskew compares Python's `ZoneInfo` conversion and PostgreSQL's `AT TIME ZONE` date bucketing. It reports disagreement and leaves the choice of reporting date to your application.
 

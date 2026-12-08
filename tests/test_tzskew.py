@@ -171,6 +171,7 @@ class PostgresTests(TestCase):
         self.assertTrue(environment["postgres"]["server_version"])
         self.assertEqual(report, {
             "zone": "America/Vancouver",
+            "postgres_recognizes_zone": True,
             "checked": 3,
             "moved_transactions": [{
                 "id": "txn-2", "timestamp_utc": "2026-11-02T07:30:00+00:00",

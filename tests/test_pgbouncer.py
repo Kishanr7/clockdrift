@@ -22,6 +22,15 @@ def run(*args):
 
 @skipUnless(DSN, "Set TZSKEW_PGBOUNCER_DSN to a transaction-mode PgBouncer")
 class PgBouncerTests(TestCase):
+    def test_unsupported_zone_rolls_back_before_next_zone(self):
+        result = run("probe", "--zone", "US/Eastern", "--zone", "UTC",
+                     "--start", "2026-12-01", "--end", "2026-12-02")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        missing, utc = json.loads(result.stdout)["reports"]
+        self.assertFalse(missing["postgres_recognizes_zone"])
+        self.assertEqual(utc["checked"], 96)
+        self.assertEqual(utc["disagreements"], [])
+
     def test_pooler_refuses_startup_options(self):
         # Control: tzskew 0.3.0 connected with options="-c ...", which fails here.
         with self.assertRaisesRegex(psycopg.OperationalError, "unsupported startup parameter"):
