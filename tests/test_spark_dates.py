@@ -25,10 +25,11 @@ class SparkDateTests(unittest.TestCase):
 
     def test_distributed_results_match_python_including_bad_keys(self):
         day, later = date(2026, 11, 1), date(2026, 11, 2)
+        control_keys = [(key, day) for key in ("\x1c", "\x1d", "\x1e", "\x1f", "\x1cvalid")]
         before = [("same", day), ("change", day), ("lost", day), ("dup", day), ("dup", later),
-                  ("null", None), (None, day), ("\t ", later)]
+                  ("null", None), (None, day), ("\t ", later), *control_keys]
         after = [("same", day), ("change", later), ("new", later), ("dup", later),
-                 ("null", None), (None, later), ("\t ", later)]
+                 ("null", None), (None, later), ("\t ", later), *control_keys]
         left = self.spark.createDataFrame(before, "`event.id` string, d date")
         right = self.spark.createDataFrame(after, "key string, business_date date")
         issues = compare_spark_dates(left, right, id_col="event.id", candidate_id="key",
