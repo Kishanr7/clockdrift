@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Match Python's blank-ID validation in PySpark for IDs made up of whitespace control characters.
+
 ## 0.8.1
 
 - Validate the zone in PostgreSQL before sampling. Unsupported zones are reported regardless of error-message language. Errors during sampling still fail the run.

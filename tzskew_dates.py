@@ -104,7 +104,8 @@ def compare_spark_dates(reference: "DataFrame", candidate: "DataFrame", *,
     old_date, new_date = F.col("reference_date"), F.col("candidate_date")
     invalid_id = F.col("id").isNull()
     if isinstance(key_type, StringType):
-        invalid_id = invalid_id | F.col("id").rlike(r"(?U)^\s*$")
+        # Python str.strip() also treats U+001C through U+001F as whitespace.
+        invalid_id = invalid_id | F.col("id").rlike(r"(?U)^[\s\u001c-\u001f]*$")
     reason = (F.when(invalid_id, "invalid_id")
                .when((old_count > 1) | (new_count > 1), "duplicate_id")
                .when(old_count == 0, "missing_reference")
