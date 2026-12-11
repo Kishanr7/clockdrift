@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.8.2
 
 - Match Python's blank-ID validation in PySpark for IDs made up of whitespace control characters.
 
