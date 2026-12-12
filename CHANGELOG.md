@@ -1,16 +1,16 @@
 # Changelog
 
-## 0.8.2
+## 0.8.2 (2026-12-11)
 
 - Match Python's blank-ID validation in PySpark for IDs made up of whitespace control characters.
 
-## 0.8.1
+## 0.8.1 (2026-12-08)
 
 - Validate the zone in PostgreSQL before sampling. Unsupported zones are reported regardless of error-message language. Errors during sampling still fail the run.
 - Default `probe --zone all` to hourly sampling and print its estimated sample count to stderr. Explicit step arguments override the default.
 - Pin the PostgreSQL CI image by digest to keep timezone-dependent test results reproducible.
 
-## 0.8.0
+## 0.8.0 (2026-12-08)
 
 - `check`, `check_events` and `probe` report whether PostgreSQL recognizes each zone. An unsupported zone sets the CLI exit code to 1 and subsequent zones still run. PostgreSQL baselines require actual dates and explain unsupported zones with exit 2.
 - `probe --zone all` tries every name from the selected Python engine in PostgreSQL, including names the server accepts as abbreviations, and reports additional PostgreSQL catalog names. Multi-zone reports summarize missing names and disagreements. Each zone uses its own read-only transaction on a shared connection.
